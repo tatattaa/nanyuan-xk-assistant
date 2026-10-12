@@ -1282,6 +1282,44 @@ function pickCoursesBucket(snap) {
 function clearSnapCtx() {
   S.snapBucket = null;
   hideSnapCats();
+  renderSnapExitBtn();
+}
+
+/* 「✕ 取消查看」按钮：只在**正在看落盘数据**（`S.snapBucket` 非空）时露面。
+   ⚠️ 它与「📂 上次数据」是两回事：那个是**进来**，这个是**出去**
+   —— 而且出去要真的把「搜索课程」恢复成还没搜过的样子，见 exitSnapshotView()。 */
+function renderSnapExitBtn() {
+  const btn = $('btnSnapExit');
+  if (!btn) return;
+  btn.style.display = S.snapBucket ? '' : 'none';
+}
+
+/* 退出「查看落盘数据」（2026-10-12 用户要求）。
+   用户口径原文是「取消查看后，搜索课程清空」，所以这里把「搜索课程」这张卡
+   恢复成**还没搜过**的样子：列表回空态、关键词清掉、结果标题与计数清掉。
+
+   🔴 关键：必须一起 `clearSnapCtx()`。留着 `S.snapBucket` 的话，
+   「选班 / 加入清单」还会拿快照桶的 tab_index / kklxdm 去执行 ——
+   界面上已经没有那份数据了、执行却还按它走，就是「界面显示值 ≠ 执行值」。
+   ⚠️ `S.expanded` 也要清：那些展开格属于上一次的结果，重画后 id 会指向别的课。 */
+function exitSnapshotView(fromButton) {
+  S.courses = [];
+  S.expanded.clear();
+  clearSnapCtx();
+  renderCourseHint('');
+  const kw = $('kw');
+  if (kw) kw.value = '';
+  const box = $('courseList');
+  if (box) box.innerHTML = '<div class="empty">输入关键词后点击「搜索」</div>';
+  const titleEl = $('courseResultTitle');
+  if (titleEl) titleEl.textContent = '';
+  const cntEl = $('courseCount');
+  if (cntEl) cntEl.textContent = '';
+  renderCoursesSnapBtn();
+  if (fromButton) {
+    logLine('已退出「查看落盘数据」，课程列表已清空。'
+      + '还想看上次保存的课程，再点「📂 上次数据」。', 'info');
+  }
 }
 
 /* 执行期该用哪个 Tab 下标：离线用桶里的，实时用下拉的。 */
@@ -1509,6 +1547,8 @@ async function loadCoursesSnapshot(forceKey) {
       tab_index: (typeof b.tab_index === 'number') ? b.tab_index : -1,
       saved_at: b.saved_at || 0,
     };
+    // 「✕ 取消查看」的显隐跟着它走（这一刻起才算「正在看落盘数据」）
+    renderSnapExitBtn();
     // 离线类别切换条：列出所有桶，当前那一个高亮
     renderSnapCats(r.available || [], b.key);
     S.courses = groupByCourse(r.rows || []);
@@ -1535,7 +1575,12 @@ async function loadCoursesSnapshot(forceKey) {
       + (autoNote ? '<br>' + esc(autoNote) : '')
       + '<br>' + esc(why)
       + '<br>' + clsTip
-      + (S.isOpen === true ? '<br>现在是开放期 —— 点「搜索」拿到的才是实时数据。' : ''),
+      + (S.isOpen === true ? '<br>现在是开放期 —— 点「搜索」拿到的才是实时数据。' : '')
+      + '<br>看完想回到正常状态：点标题栏右侧的「<b>✕ 取消查看</b>」（会清空这个列表）；'
+      + '或者点「<b>🔄 刷新</b>」重新问一次教务 —— '
+      + (S.isOpen === true
+        ? '**现在教务是开放的**，刷新后会自动切回实时数据。'
+        : '教务开放后刷新会自动切回实时数据。'),
       S.isOpen === false ? 'warn' : 'info');
   } catch (e) {
     logLine('加载课程数据失败：' + e.message, 'err');
@@ -1549,10 +1594,26 @@ async function loadCoursesSnapshot(forceKey) {
 //    直接挂 loadCoursesSnapshot 的话 `forceKey` 会变成事件对象（恒真）→ 走错分支。
 $('btnCoursesSnap').onclick = () => loadCoursesSnapshot();
 
-$('btnSearch').onclick = async () => {
+/* 搜索课程。
+
+   ⭐ 抽成命名函数（原来直接挂在 `#btnSearch` 上）是因为「🔄 刷新」也要走同一条路：
+   刷新到实时数据后必须**复用搜索这套渲染 + `clearSnapCtx()`**，
+   否则「退出落盘查看模式」这件事会有两套实现，迟早两边行为不一致。
+
+   `opts.silent`         = 不在缺少会话时刷日志（刷新按钮内部调用时用，避免噪音）
+   `opts.reopenExpanded` = 重画列表后，把**刷新前展开着的教学班**用实时数据重新展开
+                           （用户要求「教学班也要同步刷新」）
+   返回 true = 拿到了实时数据（调用方据此判断「已经切回实时模式」）。 */
+async function doSearch(opts) {
+  const o = opts || {};
   const kw = $('kw').value.trim();
   const ti = currentTabIndex();
-  if (ti < 0) { logLine('请先建立会话（以读取课程类别）', 'warn'); return; }
+  if (ti < 0) {
+    if (!o.silent) logLine('请先建立会话（以读取课程类别）', 'warn');
+    return false;
+  }
+  // ⚠️ 必须在 renderCourses 之前取：重画会把 DOM 连同 S.expanded 一起作废。
+  const reopen = o.reopenExpanded ? expandedKchIds() : [];
   const btn = $('btnSearch');
   btn.disabled = true; btn.textContent = '搜索中…';
   // ⭐ 带上筛选条件（若已启用）。
@@ -1562,9 +1623,13 @@ $('btnSearch').onclick = async () => {
                         + '&tab_index=' + ti + '&size=200'
                         + (filter.query ? '&' + filter.query : ''));
     S.courses = groupByCourse(r.rows || []);
+    // 列表整个换了一批 → 旧的教学班展开格全部作废。
+    // ⚠️ 必须清：`S.expanded` 的 key 是 `cls-<下标>`，而下标在新列表里指向**别的课**，
+    //    留着会让「清单变化后重算冲突」拿着别的课的教学班去算。
+    S.expanded.clear();
     renderCourses(S.courses);
     renderCourseHint('');           // 实时数据 → 清掉「这是离线数据」的提示
-    clearSnapCtx();                 // 同样清掉离线上下文 + 「快照类别」条
+    clearSnapCtx();                 // 同样清掉离线上下文 + 「快照类别」条 + 「✕ 取消查看」
     const t = currentTab();
     // 结果标题：有筛选时把条件带出来，让用户知道「现在的列表是被筛过的」。
     // ⚠️ 标题栏左边已经是「搜索课程」，这里只放筛选说明（不再重复「搜索结果」四个字）。
@@ -1576,6 +1641,9 @@ $('btnSearch').onclick = async () => {
     if (cntEl) cntEl.textContent = r.count + ' 个教学班 / ' + S.courses.length + ' 门课';
     logLine(`[${t ? t.name : ''}] 搜索「${kw || '全部'}」${filter.summary.length ? '（筛选：' + filter.summary.join('；') + '）' : ''}→ ${r.count} 个教学班 / ${S.courses.length} 门课`, 'info');
     if (!r.count) logLine('该类别下没有可选教学班（可能已选满或本轮未开放，或筛选条件过窄）', 'warn');
+    // 刷新前展开过的课 → 按实时数据重新展开（这一步就是「教学班同步刷新」）
+    if (reopen.length) await reopenExpanded(reopen);
+    return true;
   } catch (e) {
     $('courseList').innerHTML = `<div class="empty">搜索失败：${esc(e.message)}</div>`;
     logLine('搜索失败：' + e.message, 'err');
@@ -1590,10 +1658,93 @@ $('btnSearch').onclick = async () => {
           + '可以查看上次搜索保存的课程列表。', 'warn');
       }
     }
+    return false;
   } finally {
     btn.disabled = false; btn.textContent = '搜索';
   }
-};
+}
+
+$('btnSearch').onclick = () => doSearch();
+
+/* 当前**展开着教学班**的课程号列表（刷新后要按它重新展开）。 */
+function expandedKchIds() {
+  const out = [];
+  for (const ex of S.expanded.values()) {
+    const kch = ex && (ex.kch || (S.courses[ex.i] && (S.courses[ex.i].kch_id || S.courses[ex.i].kch)));
+    if (kch && !out.includes(kch)) out.push(kch);
+  }
+  return out;
+}
+
+/* 按课程号把教学班重新展开一遍。
+   🔴 走 `expandClasses` 的**实时**路（先查教务、查不到才退落盘）——
+   开放期要的就是**最新余量**，拿旧快照糊弄等于没刷新。
+   逐个 await，天然限速，不会一口气打出一串请求。 */
+async function reopenExpanded(kchIds) {
+  const idxs = [];
+  kchIds.forEach((kch) => {
+    const i = S.courses.findIndex((r) => (r.kch_id || r.kch) === kch);
+    if (i >= 0) idxs.push(i);
+  });
+  let ok = 0;
+  for (const i of idxs) {
+    const b = document.querySelector(`button[data-act="expand"][data-i="${i}"]`);
+    if (!b) continue;
+    await expandClasses(i, b);
+    ok += 1;
+  }
+  if (ok) logLine(`已按实时数据重新展开 ${ok} 门课的教学班`, 'info');
+}
+
+/* 「🔄 刷新」（2026-10-12 用户要求）：**只刷新「搜索课程」这一张卡**。
+
+   ⚠️ 边界（用户明确过）：不碰「已选课程」—— 那边有自己的「刷新」按钮。
+   本按钮负责的范围 = 「搜索课程」卡片自己的上下文，也就是
+   **课程类别下拉 / 课程列表 / 教学班** 这三样。
+
+   ⭐ 核心语义：**只要刷新到实时教学班数据，就自动退出「查看落盘数据」**，
+   回到正常使用状态 —— 不必等用户自己想起来去点「✕ 取消查看」。
+   （「退出」这件事由 `doSearch` 里的 `clearSnapCtx()` 完成，不另写一套。） */
+async function refreshCourseSearch() {
+  const btn = $('btnCoursesRefresh');
+  if (btn) { btn.disabled = true; btn.textContent = '刷新中…'; }
+  try {
+    // ① 真的重打一次教务（force）—— 开放后 Index 页才会重新出现课程 Tab。
+    //    🔴 必须带 force：`/api/init` 默认复用当日缓存，那等于没刷新。
+    //    （课程类别是「搜索课程」的查询上下文，所以属于本按钮的职责范围。）
+    let ir = null;
+    try {
+      ir = await api('POST', '/api/init?force=1');
+    } catch (e) {
+      // 刷新失败（会话过期 / 网络抖动）不该让整个按钮烂掉 —— 记一条，继续刷别的
+      logLine('刷新选课上下文失败：' + e.message, 'warn');
+    }
+    // ② 课程类别下拉同步刷新（用户点名要）
+    await loadTabs();
+    // ③ 顺带让顶部状态胶囊跟着更新（`📂 上次数据` 的显隐、能不能实时搜都看 is_open）
+    await refreshState();
+    if (ir) {
+      logLine(`刷新完成：${ir.field_count} 个字段 / ${ir.tabs} 个课程类别；`
+        + (ir.is_open ? '✅ 选课已开放' : '教务仍未开放'), ir.is_open ? 'ok' : 'warn');
+    }
+    // ④ 拉一次实时课程 + 按实时数据重新展开教学班。
+    //    ⭐ 成功即等于「刷新到实时教学班数据」→ doSearch 内部已 clearSnapCtx()，
+    //       「搜索课程」自动回到正常使用状态，不再是「查看落盘数据」。
+    if (S.isOpen === true) {
+      const live = await doSearch({ silent: true, reopenExpanded: true });
+      if (live) logLine('已切回**实时数据**，不再显示落盘快照。', 'ok');
+    } else {
+      logLine('教务仍未开放，拿不到实时课程 / 教学班数据。'
+        + '要继续看上次保存的，点「📂 上次数据」。', 'warn');
+    }
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '🔄 刷新'; }
+    renderCoursesSnapBtn();
+  }
+}
+
+$('btnCoursesRefresh').onclick = () => refreshCourseSearch();
+$('btnSnapExit').onclick = () => exitSnapshotView(true);
 
 /* 后端返回的是「教学班」级行，同一门课会有多行 → 按 kch_id 聚合成一门课，
    教学班数记在 jxb_count，容量等细节在展开时再查。*/

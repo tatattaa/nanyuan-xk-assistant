@@ -545,17 +545,22 @@ def create_app() -> FastAPI:
         return _do_init(sess, force=True)
 
     @app.post("/api/init")
-    def do_init():
+    def do_init(force: bool = Query(False)):
         """初始化选课上下文（拉 Tab / 隐藏域 / 加密串）。
 
         ⭐ 2026-10-02 与 `/api/session/password`（with_init=False）配套：
         前端登录成功后先切主界面，再调本接口补齐上下文 —— 避免用户盯着登录卡等。
         force=False：无缓存时同样会真打教务；已有当日缓存则直接复用（省一次往返）。
+
+        ⭐ 2026-10-12 新增 `force=1`：**忽略缓存、真的重打一次教务**。
+        前端的「🔄 刷新」按钮走的就是这条路 —— 复用缓存等于没刷新
+        （教务开放后 Index 页才会重新出现课程 Tab，不真打一次就永远看不到）。
+        默认 False 保持原行为，老调用方不受影响。
         """
         sess = RUNTIME.session
         if not sess:
             raise HTTPException(400, "尚未建立会话")
-        return _do_init(sess)
+        return _do_init(sess, force=force)
 
     @app.get("/api/presence")
     async def presence_stream():

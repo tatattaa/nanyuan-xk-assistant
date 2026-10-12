@@ -196,6 +196,17 @@
                 （开放期「搜索」就是实时的，这个离线入口只会碍眼）。 -->
         <button class="tiny" id="btnCoursesSnap" style="display:none"
                 title="加载上次搜索保存的课程数据（离线，用于未开放期查看）">📂 上次数据</button>
+        <!-- 「取消查看」：**只在「正在看落盘数据」时出现**（renderSnapExitBtn() 控制）。
+             语义不是「收起一条提示」，而是真的退出离线查看状态 ——
+             点了之后「搜索课程」恢复成还没搜过的样子（列表/关键词/结果标题全清空）。 -->
+        <button class="tiny" id="btnSnapExit" style="display:none"
+                title="退出「查看落盘数据」，并清空下面的课程列表">✕ 取消查看</button>
+        <!-- 「刷新」：常驻，**只刷新「搜索课程」这一张卡**
+             （课程类别 / 课程列表 / 教学班；不碰「已选课程」，那边有自己的刷新按钮）。
+             ⭐ 关键语义（2026-10-12 用户要求）：**只要刷新到实时教学班数据，
+                「搜索课程」就自动退出「查看落盘数据」，回到正常使用状态。** -->
+        <button class="tiny" id="btnCoursesRefresh"
+                title="刷新「搜索课程」：重新向教务确认开放状态，并同步刷新课程类别 / 课程 / 教学班">🔄 刷新</button>
       </header>
       <div class="body">
         <div class="row">
