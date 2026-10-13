@@ -20,7 +20,7 @@ from datetime import datetime, timedelta
 sys.path.insert(0, ".")
 
 from core.client import Jxb
-from core.errors import FailureKind
+from core.errors import FailureKind, XKError
 from engine.plan import Plan, PlanItem, parse_when
 from engine.runner import GrabbingRunner
 
@@ -361,6 +361,98 @@ if _ps:
            all(m <= _deadline + 0.2 for m in _tail), f"{[round(m - _deadline, 2) for m in _tail]}")
     expect("  退避段本来就比尾段稀（证明尾段是「加密」而不是全程都这么密）",
            len(_inits) > len(_tail), f"全段 {len(_inits)} 次 vs 尾段 {len(_tail)} 次")
+
+# ===========================================================================
+print()
+print("场景 E3：「空令牌 + 闸门已开」绝不盲发（2026-10-13 修掉的窄洞）")
+# ===========================================================================
+# 洞的形状：`_tick_submit` 的 NOT_OPEN 分支在重抓上下文、把 `is_open` 翻成 True 时，
+# 会顺手 `_resolve_do_id` 补令牌 —— 可那一发**恰好网络抖动失败**（只记一句
+# 「重解析教学班失败」）的话，`do_id` 仍是空的。下一轮 `gate_open` 已经是 True，
+# 于是就会带着**空令牌**把 `submit()` 真的发出去：白吃一次额度、必然被教务拒。
+#
+# ⚠️ 分清两种「空令牌 submit」：
+#   · 闸门关着时带着空令牌调 `submit()` —— 这是**既有设计**（零请求，被本地闸门挡下），
+#     合法，`_tick_resolve` 的 NOT_OPEN 分支就靠它。
+#   · 闸门开着时发出去的 —— 这才叫**盲发**，是我们的洞。
+# 所以断言钉的是「**真发出去的**每一次都带非空令牌」，不是「一次都不许调 submit」。
+#
+# 把坏路**确定性地**做出来：
+#   · 第 1 次 init（`_prepare` 的「计划开始」）→ 仍未开放
+#   · 第 2 次 init（NOT_OPEN 分支的重抓）→ 翻成开放，且**紧接着那次解析故意失败**
+# 断言（结构判据，不写死文案、不写死第几轮）：
+#   ④ 确实走过坏路 ← 否则其余断言是假绿
+#   ① 真发出去的每一次都带非空令牌（核心）
+#   ② 守卫是「先补解析」不是「不发」—— 最终仍然抢到
+#   ③ 退回解析那次零请求、不吃额度（attempt 事件恰好 1 条）
+
+
+class LateOpenThenQueryFail(RecordingClient):
+    """初始未开放；重抓后翻成开放；**翻开放后的第一次解析故意失败**（模拟抖动）。"""
+
+    def __init__(self, clock):
+        super().__init__(clock)
+        self.blocked = []      # 被本地闸门挡下的（零请求）
+        self.sent = []         # **真发出去**的 —— (do_id, mono)
+        self._inits = 0
+        self._open = False
+        self._fail_next_query = False
+
+    def init(self, force=False):
+        self.calls.append(("init", time.monotonic(), ""))
+        self._inits += 1
+        if self._inits >= 2:                 # 第二次 = NOT_OPEN 分支那次重抓
+            self._open = True
+            self._fail_next_query = True     # 翻开放后的首次解析故意失败
+        return {"_open": "1" if self._open else "0"}
+
+    @property
+    def is_open(self):
+        return self._open
+
+    def query_classes(self, kch_id, *, tab=None, kklxdm=None, cxbj="0", fxbj="0"):
+        self.calls.append(("query_classes", time.monotonic(), kch_id))
+        if not self._open:
+            raise XKError(FailureKind.NOT_OPEN, "教务未开放")
+        if self._fail_next_query:
+            self._fail_next_query = False
+            raise XKError(FailureKind.NETWORK, "模拟网络抖动")
+        return super().query_classes(kch_id, tab=tab, kklxdm=kklxdm, cxbj=cxbj, fxbj=fxbj)
+
+    def submit(self, kch_id, do_id, **kw):
+        if not self._open:
+            # 本地闸门（真实 client 里就是这一句：`if not self.is_open: → NOT_OPEN`）
+            self.blocked.append((do_id, time.monotonic()))
+            self.calls.append(("submit", time.monotonic(), kch_id))
+            return {"success": False, "flag": "", "msg": "教务未开放",
+                    "kind": FailureKind.NOT_OPEN}
+        self.sent.append((do_id, time.monotonic()))
+        return super().submit(kch_id, do_id, **kw)
+
+
+_ck7 = FakeClock(offset=0.0)
+_cli7 = LateOpenThenQueryFail(_ck7)
+_plan7 = Plan(global_deadline_s=8.0)          # start_at 默认 None = 立即模式
+_plan7.add(PlanItem(kch_id="LK", kcmc="空令牌课"))
+_events7 = run_plan(_cli7, _plan7, timeout=15.0)
+
+_n_attempt = sum(1 for e in _events7 if e["type"] == "attempt")
+print(f"   闸门挡下 {len(_cli7.blocked)} 次 / 真发 {len(_cli7.sent)} 次；"
+      f"真发令牌 = {[d or '(空)' for d, _ in _cli7.sent]}；attempt 事件 {_n_attempt} 条")
+expect("⭐⭐ 不盲发：**真发出去**的每一次都带非空令牌",
+       bool(_cli7.sent) and all(d for d, _ in _cli7.sent),
+       f"真发令牌 {[d or '(空)' for d, _ in _cli7.sent]}")
+expect("⭐ 守卫是「先补解析」而不是「不发」—— 最终仍然抢到",
+       len(_plan7.won) == 1,
+       f"won={len(_plan7.won)} state={_plan7.items[0].state.value}")
+expect("  退回解析相位那一次零请求、不吃额度（attempt 事件恰好 1 条）",
+       _n_attempt == 1, f"{_n_attempt} 条")
+expect("④ 确实走过那条坏路：出现过「重解析教学班失败」（否则上面几条是假绿）",
+       any("重解析教学班失败" in (e["msg"] or "") for e in _events7),
+       "没走到洞的场景")
+expect("  闸门关着时确实带着空令牌调过 submit（这是既有设计，零请求）",
+       bool(_cli7.blocked) and not _cli7.blocked[0][0],
+       f"blocked={_cli7.blocked}")
 
 # ===========================================================================
 print()

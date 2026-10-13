@@ -1257,6 +1257,23 @@ class GrabbingRunner:
         serial_mode = normalize_retry_mode(self.plan.retry_mode) == RETRY_SERIAL
         gate_open = self.client.is_open
 
+        # 🔴 **空令牌 + 闸门已开 = 上一轮补解析失败 → 退回解析相位，绝不盲发。**
+        #
+        # 不变式：进入提交相位时 `do_id` 为空 ⇒ `is_open` 必为 False ⇒ 下一句 `submit()`
+        # 会被本地闸门挡下（**零请求**）。这正是「未开放时带着空令牌进提交循环」
+        # （`_tick_resolve` 的 NOT_OPEN 分支）得以成立的前提。
+        #
+        # 破坏路径（窄，但真实）：NOT_OPEN 分支重抓上下文把 `is_open` 翻成 True 时，
+        # 会顺手 `_resolve_do_id` 补令牌 —— 可那一发**恰好网络抖动失败**（只记一句
+        # 「重解析教学班失败」）的话，`do_id` 仍是空的，下一轮就会带着空令牌发出
+        # `submit()`：白吃一次额度、必然被教务拒，也违反「绝不盲发空 do_id」。
+        #
+        # 修法 = 退回解析相位。`_ADVANCE` 零请求、不吃额度；`_tick_resolve` 自带
+        # `RESOLVE_TRIES_MAX` 预算，解析不到会自己判死，不会原地打转。
+        if not item.do_id and gate_open:
+            tk.phase = _Phase.RESOLVE
+            return _ADVANCE
+
         # max_attempts <= 0 表示「不限次数」（蹲课按时间不按次数），跳过次数闸。
         if serial_mode:
             # 旧方案：次数闸只看额度，不看闸门
