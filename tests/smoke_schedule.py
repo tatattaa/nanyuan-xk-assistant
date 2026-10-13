@@ -138,6 +138,9 @@ def run_plan(client, plan, timeout=15.0):
             "wall": time.time(),
             "msg": ev.message,
             "kind": ev.kind.value if ev.kind else None,
+            # ⭐ 带上 extra：`prewarm_start` 的 extra 里有 `deadline_monotonic`，
+            #    尾段节拍的断言要靠它划「最后 3 秒」。少一个键不影响其它场景。
+            "extra": dict(getattr(ev, "extra", None) or {}),
         })
 
     runner = GrabbingRunner(client, plan, on_event=sink)
@@ -304,6 +307,60 @@ expect("开火后持续重试", types5.count("attempt") >= 3, f"实际 {types5.c
 expect("出现 retry_wait（可重试失败语义）", "retry_wait" in types5)
 expect("最终抢到且次数正确", item5.state.value == "won" and item5.attempts == 3,
        f"{item5.state.value}/{item5.attempts}")
+
+# ===========================================================================
+print()
+print("场景 E2：预热尾段（最后 3 秒）固定 1 秒采样（2026-10-13 用户要求）")
+# ===========================================================================
+# 为什么单独钉这一条：预热相整体是**退避**的（1.5s → ×1.5 → 封顶 8s），
+# 封顶 8 秒会让「最后一次采样」停在 T0−8s 附近，最后 3 秒一次都不探 ——
+# 而教务恰恰常常就在开抢那一刻才开放，那时最需要的正是密采样。
+#
+# ⚠️ 断言要**结构判据**、不写死具体时刻：
+#   只看「尾段内相邻两次采样的最大间隔」，与「尾段内至少采了几次」。
+#    退避段本来就稀疏（>1.5s），所以不能拿全段间隔当判据。
+
+
+class ClosedClient(RecordingClient):
+    """预热期永远「未开放」→ `_prewarm` 会一直退避轮询到 T0。"""
+
+    def init(self, force=False):
+        self.calls.append(("init", time.monotonic(), ""))
+        return {"_open": "0"}
+
+    @property
+    def is_open(self):
+        return False
+
+
+_ck6 = FakeClock(offset=0.0)
+_cli6 = ClosedClient(_ck6)
+# warmup_s 取 6 秒、T0 取 +7 秒 → 预热相约 5.7 秒，测试总耗时可接受。
+# global_deadline_s 只用来兜住「开火后那段 NOT_OPEN 重试」，别让它跑满 60 秒耐心。
+_plan6 = Plan(start_at=_ck6.server_now() + 7.0, warmup_s=6.0, global_deadline_s=7.6)
+_plan6.add(PlanItem(kch_id="PW", kcmc="预热尾段课"))
+_events6 = run_plan(_cli6, _plan6, timeout=15.0)
+
+_ps = [e for e in _events6 if e["type"] == "prewarm_start"]
+expect("预热相确实开始了（否则下面的断言是空转）", len(_ps) == 1, f"{len(_ps)} 个 prewarm_start")
+
+if _ps:
+    _deadline = _ps[0]["extra"].get("deadline_monotonic")
+    # 只取**预热相期间**的 context 重抓（init）—— 开火后 NOT_OPEN 分支也会 init，
+    # 那一套是 1 秒节拍、另有守卫（smoke_p0），混进来会让判据失去意义。
+    _fire_mono = next((e["mono"] for e in _events6 if e["type"] == "fire"), float("inf"))
+    _inits = [m for n, m, _ in _cli6.calls if n == "init" and m <= _fire_mono]
+    _tail = [m for m in _inits if m >= _deadline - 3.0]
+    _gaps = [round(b - a, 3) for a, b in zip(_tail, _tail[1:])]
+    print(f"   预热重抓 {len(_inits)} 次；尾段（deadline−3s 内）{len(_tail)} 次；间隔 {_gaps}")
+    expect("⭐ 尾段至少采样 2 次（退避封顶 8 秒时这里会只有 0~1 次）",
+           len(_tail) >= 2, f"尾段只有 {len(_tail)} 次")
+    expect("⭐⭐ 尾段相邻间隔 ≤ 1.3 秒（固定 1 秒，留调度抖动余量）",
+           bool(_gaps) and max(_gaps) <= 1.3, f"间隔 {_gaps}")
+    expect("  尾段采样确实落在 deadline 之前（没越界）",
+           all(m <= _deadline + 0.2 for m in _tail), f"{[round(m - _deadline, 2) for m in _tail]}")
+    expect("  退避段本来就比尾段稀（证明尾段是「加密」而不是全程都这么密）",
+           len(_inits) > len(_tail), f"全段 {len(_inits)} 次 vs 尾段 {len(_tail)} 次")
 
 # ===========================================================================
 print()

@@ -259,6 +259,21 @@ def not_open_grace_for_mode(mode: object) -> float:
             if normalize_retry_mode(mode) == RETRY_ROUND_ROBIN
             else SERIAL_NOT_OPEN_GRACE_S)
 
+#: ⭐ **预热相尾段**（2026-10-13 用户要求）：「最后 3 秒固定 1 秒」。
+#:
+#: 预热相本身是**退避**的（`Plan::warmup_interval_ms` 1.5 s → ×`warmup_backoff` 1.5
+#: → 封顶 `warmup_max_interval_ms` 8 s），退避的理由是「开放前教学班查不到，
+#: 密集轮询既无收益又招眼」。但那个理由**在 T0 附近不成立**：
+#: 教务常常就在开抢那一刻才开放，而封顶 8 秒会让「最后一次采样」落在 T0−8 s 附近 ——
+#: 到点开火时手里那份上下文还是 8 秒前的，甚至一次都没探到已经开放。
+#: 所以在最后这几秒改成固定 1 秒（与开火后 `_tick_submit` 的 NOT_OPEN 重抓同节拍），
+#: 让「T0 前」与「T0 后」的探测粒度接得上。
+#:
+#: ⚠️ 只在这几秒内加密 —— 未开放期多花的请求极其有限（约 3 个 GET），
+#:    不会变成「整段预热相都在密集轮询」。
+PREWARM_TAIL_S = 3.0
+PREWARM_TAIL_INTERVAL_S = 1.0
+
 #: 「未开放」每一轮重抓上下文之间的等待（秒）。
 #:
 #: 这个数直接等于「教务开放后多久这边才发现」的**上界** —— 因为探测开放靠的就是
@@ -655,6 +670,10 @@ class GrabbingRunner:
         warmup_max_interval_ms）。开放前教学班查不到，密集轮询既无收益又招眼，
         退避后采样点自然向 T0 收拢。
 
+        ⭐ **但最后 `PREWARM_TAIL_S` 秒改成固定 `PREWARM_TAIL_INTERVAL_S`**
+        （2026-10-13 用户要求）：退避在 T0 附近不成立 —— 见那两个常量的说明。
+        没有它的话，8 秒的封顶会让最后一次采样停在 T0−8 s，尾段一次都不探。
+
         ⭐ **每一轮都先把上下文刷成当下的**（P0）：这是「教务一恢复开放就能立刻
         用上真上下文」的唯一保证 —— 否则整段预热相都在拿上午那份上下文空转，
         到 T0 才第一次真问服务器，等于把 3 跳 ≈ 0.9 s 的刷新挂在开火后面。
@@ -738,11 +757,23 @@ class GrabbingRunner:
                     )
                     return
 
-            # 退避等待（可被 stop 打断），但不越过 deadline
+            # 退避等待（可被 stop 打断），但不越过 deadline。
+            #
+            # ⭐ **临近开火改成固定节拍**（2026-10-13 用户要求「最后 3 秒固定 1 秒」）。
+            #    为什么需要：退避是为了「离 T0 还远时少打扰教务」，但**越接近 T0 越需要密** ——
+            #    教务常常就在开抢那一刻才开放，这时采样越稀，越容易「到点了还以为没开」。
+            #    而封顶 8 秒意味着：若上一次采样落在 T0−8.2 s，下一觉会直接睡到 T0
+            #    （`min(deadline, …)` 把它夹住了）→ **最后 3 秒一次都不探**。
+            #    所以这里不只是「尾段改用 1 秒」，还要**保证不睡过尾段起点**（下面那个 min）。
             remain = deadline - time.monotonic()
             if remain <= 0:
                 break
-            if self._sleep_until(min(deadline, time.monotonic() + interval)):
+            if remain <= PREWARM_TAIL_S:
+                wait = PREWARM_TAIL_INTERVAL_S
+            else:
+                # 最多睡到「尾段起点」，别一觉睡进尾段里 —— 否则上面那条分支根本没机会执行。
+                wait = min(interval, remain - PREWARM_TAIL_S)
+            if self._sleep_until(min(deadline, time.monotonic() + wait)):
                 return  # 被 stop 打断
             interval = min(
                 interval * plan.warmup_backoff,
