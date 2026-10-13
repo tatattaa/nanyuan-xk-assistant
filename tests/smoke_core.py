@@ -22,6 +22,8 @@ from core.config import (
 from core.errors import KIND_LABEL, classify_state, classify_text, classify_response
 from core.drop import drop_state
 from engine import GrabbingRunner, Plan, PlanItem, Event, EventType, TaskState
+from engine.plan import max_attempts_for_mode as _mam  # noqa: E402
+from engine.runner import not_open_grace_for_mode as _grace  # noqa: E402
 
 # ---- 离线断言（不碰网络）--------------------------------------------------
 _fails = []
@@ -297,7 +299,8 @@ expect("build_entry 地点转单行", e.jxdd_text == "11-403 / 9-401")
 expect("build_entry 自选否文案", e.zixf_cn == "系统调整" and e.sxbj_cn == "已选上")
 expect("build_entry 生成 2 个时段", len(e.slots) == 2)
 
-# 冲突检索：同一门课自己不算冲突（铁律 #6 同一门课只押一个班）
+# 冲突检索：同一门课自己不算冲突（同课押多班时，这些班是**同一门课的不同班**，
+# 不是「两门课撞时间」；拿到一个班后其余班由 runner::_skip_after_win 规则 ① 跳过）
 other = build_entry({"kch_id": "999", "kcmc": "别人的课", "sksj": "星期三第3-5节{1-17周}"})
 expect("撞上别的课 → 命中硬冲突",
        len(find_conflicts(e.slots, [other])) == 1
@@ -369,12 +372,16 @@ expect("同节次且周次重叠 → 算互斥，且只报一次",
               .add(PlanItem(kch_id="X2", slots=parse_sksj("星期二第4-5节{9周}")))
               .conflict_pairs() == [[0, 1]])
 
-# 同课不同班（蹲课允许，2026-10-01）：时间重叠但**不算互斥**，不该互相跳过
+# 同课不同班（2026-10-01 蹲课开始允许；2026-10-13 抢课清单也放开）：
+# 时间重叠但**不算互斥**，不该互相跳过 —— 它们是**不同教学班的名额**，
+# 一个班满了不代表另一个班也满。
+# ⚠️ 「拿到一个班之后其余班不再发」是**另一条**规则（runner::_skip_after_win 规则 ①），
+#    按 kch_id 判、抢课与蹲课都生效 —— 那条在 smoke_e2e 6b/6c 里钉。
 _sc = Plan()
 _sc.add(PlanItem(kch_id="SC1", do_id="doA", kcmc="同课甲班", slots=parse_sksj("星期二第3-5节{1-17周}")))
 _sc.add(PlanItem(kch_id="SC1", do_id="doB", kcmc="同课乙班", slots=parse_sksj("星期二第3-5节{1-17周}")))
 expect("⭐ 同课不同班 → 不算互斥（conflict_pairs 空）", _sc.conflict_pairs() == [])
-expect("⭐ 同课不同班 → conflicts_with 不挑出（执行期不跳过）",
+expect("⭐ 同课不同班 → conflicts_with 不挑出（时段口径上互不跳过）",
        _sc.conflicts_with(_sc.items[0]) == [])
 
 # ---- 退课资格（core/drop.py）---------------------------------------------
@@ -516,6 +523,35 @@ _pc.add(PlanItem(kch_id="C", xf=""))        # 空学分按 0 计，不能把整�
 _pc.add(PlanItem(kch_id="D", xf="乱写"))    # 非法值同样按 0
 expect("待加选学分 = 3.5（空/非法学分按 0 计）", _pc.total_credit() == 3.5)
 expect("空清单待加选学分 = 0", Plan().total_credit() == 0.0)
+
+# ⭐ 同课押多班：学分只能算**一次**（2026-10-13 随放开同课多班补上）
+#    逐项累加会让「待加选学分」虚高，进而把「剩余可选学分够不够」算错。
+_pc3 = Plan()
+_pc3.add(PlanItem(kch_id="SC1", jxb_id="jA", xf="2.0", priority=0))
+_pc3.add(PlanItem(kch_id="SC1", jxb_id="jB", xf="2.0", priority=1))   # 同课另一个班
+_pc3.add(PlanItem(kch_id="SC1", jxb_id="jC", xf="2.0", priority=2))   # 同课第三个班
+_pc3.add(PlanItem(kch_id="OTHER", jxb_id="jD", xf="1.5", priority=3))
+expect("⭐ 同课多班 → 学分只算一次（2.0 + 1.5 = 3.5，不是 7.5）", _pc3.total_credit() == 3.5)
+
+# ⭐ 次数闸上限**按派发方式取**（2026-10-13 用户拍板：串行 20 / 轮流 31）。
+#    `max_attempts_for_mode()` 是后端唯一取用入口（`ui/app.py` 入库防呆 +
+#    `engine/runner.py` 都用它）；前端 `app.js::maxAttemptsForMode()` 是镜像。
+expect("⭐ 串行 → 次数闸 20", _mam("serial") == 20, _mam("serial"))
+expect("⭐ 轮流发送 → 次数闸 31", _mam("round_robin") == 31, _mam("round_robin"))
+expect("⭐ 认不出的写法按**默认模式**（round_robin）兜底 → 31",
+       _mam("") == 31 and _mam("啥也不是") == 31 and _mam(None) == 31)
+expect("⭐ 中文别名也认（「串行」→ 20）", _mam("串行") == 20 and _mam("顺序") == 20)
+expect("⭐ `PlanItem.max_attempts` 的兜底默认仍 = 20（MAX_ATTEMPTS，串行那档）",
+       PlanItem(kch_id="X").max_attempts == 20, PlanItem(kch_id="X").max_attempts)
+# 🔴 两档必须**不同**：若谁把二者改成同一个数，上面几条会同时绿着通过而失去意义 ——
+#    所以再钉一次「它们不一样」这个事实本身。
+expect("⭐⭐ 两档确实是两个数（防止有人把它们改成同一个值后「全绿」）",
+       _mam("serial") != _mam("round_robin"))
+# ⭐ 未开放耐心也按模式取（串行 30 秒＝旧方案 / 轮流 60 秒）
+_expect_grace = _grace("round_robin")
+expect("⭐ 未开放耐心：轮流 60 秒", _expect_grace == 60.0, _expect_grace)
+expect("⭐ 未开放耐心：串行 30 秒（旧方案原值）", _grace("serial") == 30.0, _grace("serial"))
+expect("⭐ 认不出的模式按 round_robin → 60 秒", _grace("") == 60.0 and _grace(None) == 60.0)
 
 # ---- 选课期关闭时的语义（2026-09-29 实测）-----------------------------------
 # 教务关闭期返回 HTTP 200 + 「当前不属于选课阶段」+ 隐藏域 iskxk=0。

@@ -41,6 +41,23 @@ PLAN_FORMAT_VERSION = 1
 #: 或者另开一个上限常量，别偷偷把这个值调大（那会把抢课也一起拖长）。
 MAX_ATTEMPTS = 20
 
+#: ⭐ **轮流发送**模式下的尝试次数上限（2026-10-13 用户拍板：20 → 31）。
+#:
+#: 为什么两种模式不一样（用户的原话：「串行模式保留旧方案，轮流模式用现改的这个，
+#: 并且将这模式的次数闸改到 31 次」）：
+#:
+#:   · serial（串行）     一项打到终态才轮到下一项 —— 火力集中在最优先的课上，
+#:                        20 次足够；而且整轮不该被一项占太久。
+#:   · round_robin（轮流）每回合给每项各发一发，单看某一项「被轮到的次数」比串行少；
+#:                        而且它要覆盖「未开放耐心 60 秒」那一段
+#:                        （`runner::NOT_OPEN_GRACE_S` ÷ `NOT_OPEN_RETRY_WAIT_S`
+#:                         = 60 ÷ 2 = 30 轮），所以给 **31 次**（30 轮 + 1 次余量）。
+#:
+#: 🔴 权威定义**只有这里**（`MAX_ATTEMPTS` 与 `MAX_ATTEMPTS_ROUND_ROBIN` 两处字面量）；
+#:    `max_attempts_for_mode()` 是取用入口；前端 `ui/static/app.js::MAX_ATTEMPTS` /
+#:    `MAX_ATTEMPTS_RR` 是**镜像**（纯前端零构建，没法 import）——**改一处必须改另一处**。
+MAX_ATTEMPTS_ROUND_ROBIN = 31
+
 #: 派发方式（开火相内部怎么把请求排出去）。完整论证见 `engine/runner.py` 的长注释。
 #:
 #:   serial       一项打到终态才轮到下一项 —— 火力集中，命中即收工
@@ -83,6 +100,19 @@ def normalize_retry_mode(value: object) -> str:
 def retry_mode_label(value: object) -> str:
     """中文标签（日志/界面用），保证「显示的口径」与「实际执行的模式」同源。"""
     return "轮流发送" if normalize_retry_mode(value) == RETRY_ROUND_ROBIN else "串行"
+
+
+def max_attempts_for_mode(mode: object) -> int:
+    """这个派发方式下，「抢课」单项的尝试次数上限（串行 20 / 轮流 31）。
+
+    ⭐ **后端唯一取用入口** —— `ui/app.py`（入库防呆）与 `engine/runner.py`
+       都从这里取；前端 `app.js::maxAttemptsForMode()` 是它的镜像。
+
+    ⚠️ 别在别处写字面量 20 / 31 —— 这两个数只在模块顶部那一对常量里出现。
+    """
+    return (MAX_ATTEMPTS_ROUND_ROBIN
+            if normalize_retry_mode(mode) == RETRY_ROUND_ROBIN
+            else MAX_ATTEMPTS)
 
 
 def parse_when(spec: str, *, now: float | None = None) -> float:
@@ -216,7 +246,13 @@ class PlanItem:
         刻意**只用 `kch_id`**，不用 `kch_id/do_id`：`do_id` 是 256 位的加密令牌，
         塞进日志前缀会把一整行冲掉 —— 而铁律 #10 要的是「能读懂的原因」，不是一串密文。
         何况令牌每次查询都重新下发（铁律 #5），日志里同一个目标的 key 会跳来跳去，
-        前后反而对不上。铁律 #6 保证同一门课在清单里只押一个班，所以 kch_id 足够唯一。
+        前后反而对不上。
+
+        ⚠️ 2026-10-13 起清单允许**同课押多班**（原铁律 #6 作废）→ `kch_id` 不再唯一。
+        这里保持只用课程号（它仍是「这门课」的标识），去重/区分到「哪个班」的活交给：
+          · 前端的 `planKey()`（`jxb_id` 优先）—— 管界面上的清单项；
+          · 引擎的 `GrabbingRunner._key_of()`（同课多班时才补 `jxb_id` 后缀）—— 管日志前缀；
+          · `GrabbingRunner._ticks` 的下标是 `id(item)`—— 管推进状态。
         """
         return self.kch_id or self.do_id
 
@@ -312,9 +348,20 @@ class Plan:
         口径与 UI / CLI 共用一处，避免两边各算一遍算歪。
         学分缺失或写错一律按 0 计 —— 宁可少算也不能因为一个空串把整条显示搞崩，
         反正另一头有「剩余可选学分」兜着，用户看得出对不对。
+
+        ⭐ **同一门课只算一次**（2026-10-13 随「抢课清单允许同课押多班」一起补）：
+        清单里出现同一门课的两个教学班时，它们共享同一份学分 —— 逐项累加会让
+        这里虚高，进而把「剩余可选学分够不够」算错（界面据此提示用户能不能加课）。
+        按课程号去重，取的顺序是优先级序（`sorted_items`）——
+        同课各班学分一般相同，取哪个都不影响结果，取最优先的那个只是让口径确定。
         """
         total = 0.0
-        for it in self.items:
+        seen: set[str] = set()
+        for it in self.sorted_items():
+            cid = it.kch_id or it.jxb_id or it.do_id
+            if cid and cid in seen:
+                continue
+            seen.add(cid)
             try:
                 total += float(it.xf)
             except (TypeError, ValueError):
@@ -370,12 +417,15 @@ class Plan:
         周次必须一起看：`周二 3-5节{1-5周}` 与 `周二 3-5节{6-17周}` 永远不撞，
         抢到前者后不该把后者也跳过 —— 那等于白白放弃一门本来能上的课。
 
-        ⭐ **同课不同班不算互斥**（`o.kch_id != item.kch_id`）：蹲课允许同一门课
-        押多个班（2026-10-01 用户确认「蹲课允许加同一节课的不同班」），它们常是
-        同一时段，但蹲的是**不同教学班的名额**，抢到/蹲到一个班不代表另一个班也
-        满，继续提交另一个班是合理动作，不该互相跳过。
-        对抢课无副作用 —— 铁律 #6「同一门课只押一个班」保证清单里本就不会出现
-        同课两个班，这个过滤在抢课场景是 no-op。
+        ⭐ **同课不同班不算互斥**（`o.kch_id != item.kch_id`）：同一门课押多个班时，
+        它们常是同一时段，但抢/蹲的是**不同教学班的名额** —— 一个班满了不代表另一个班也满，
+        继续提交另一个班是合理动作，不该互相跳过。
+        ⚠️ 但这**不等于「同课多班可以随便发」**：拿到一个班之后其余班由
+        `runner::_skip_after_win` 规则 ① 单独跳过（抢课与蹲课都跳，判据是 kch_id）。
+        两件事分开的理由：这里管的是「提交时**能不能发**」（时段口径，界面也用它标注互斥），
+        那边管的是「**还有没有必要发**」（教务一门课只能选一个教学班）。
+        早先这里写着「铁律 #6 保证清单里本就不会出现同课两个班」——那条铁律
+        2026-10-13 已作废（抢课清单现在也允许同课押多班），这句随之改写。
 
         时段未知（slots 为空）的项**不参与**判定 —— 宁可按原样试，也不要凭缺失
         的信息把一项白白跳过。
@@ -393,8 +443,9 @@ class Plan:
         """互斥项的下标对 `[[i, j], ...]`（i < j），给界面标注抢课顺序用。
 
         口径同 `conflicts_with`（星期+节次+周次三者都重叠，且**同课不同班不算**）。
-        走 `items` 的下标而不是 key：同一门课只押一个班（铁律 #6），
-        但 key 仍可能因为 do_id 未解析而重复，下标是唯一无歧义的。
+        走 `items` 的下标而不是 key：同一门课押多个班时 `kch_id` 必然重复
+        （`PlanItem.key` 就是课程号），加上 `do_id` 未解析的空档，
+        下标是唯一无歧义的标识。
         """
         out: list[list[int]] = []
         items = self.items

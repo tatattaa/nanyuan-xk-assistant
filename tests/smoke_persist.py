@@ -203,8 +203,18 @@ plan_file = S.plan_path()
 _state_src = (Path(__file__).resolve().parents[1] / "ui" / "state.py").read_text(encoding="utf-8")
 expect("清单文件名是常量 plan.json（不按时间戳/哈希分文件 → 不会堆积历史）",
        '_PLAN_FILE = "plan.json"' in _state_src)
-expect("落盘用 os.replace 原子覆盖（不会留下半截 JSON）", "os.replace(tmp, p)" in _state_src)
-expect("空清单 = 删文件", "p.unlink()" in _state_src)
+expect("落盘用 os.replace 原子覆盖（不会留下半截 JSON）", "os.replace(tmp, path)" in _state_src)
+# 🔴 2026-10-12 立（用户真实丢了 3 项清单之后）：撤盘必须**先备份 + 记日志**。
+#    原来只有一句 `path.unlink()`：不备份、不打日志 → 文件没了既查不出原因也救不回来。
+expect("空清单 = 撤文件（先把原文件挪成 .bak，不是直接销毁）",
+       "_discard_plan_file(path, reason)" in _state_src
+       and "os.replace(path, bak)" in _state_src)
+expect("🔴 撤盘必须留日志（能回溯「什么时候、因为什么没的」）",
+       "清单落盘文件已撤下" in _state_src)
+expect("🔴 清盘只走显式入口：set_plan 传空清单**不动磁盘**",
+       "要清磁盘请走 clear_plan" in _state_src)
+expect("🔴 覆盖成更少的项数也要留痕（防「3 项悄悄变 1 项」）",
+       "项 → %d 项（少了" in _state_src)
 
 rt = S.Runtime()
 expect("全新启动：没有清单", rt.plan is None and rt.plan_meta == {})
@@ -290,10 +300,52 @@ expect("⭐⭐ 加载失败**绝不清空**内存里已有的清单", rt5.plan i
        and len(rt5.plan.items) == 1, f"实际 {rt5.plan}")
 
 
-# --- 空清单：文件必须被删掉 --------------------------------------------------
+# --- 空清单：**绝不动磁盘**；只有显式 clear_plan 才撤盘（2026-10-12 修的真事故）---
+# 事故现场：用户要求「启动不自动恢复清单」⇒「内存空 / 磁盘有」是**常态**；
+# 而 set_plan(传空清单) 以前会顺手把磁盘那份删掉 —— 用户攒的 3 项就这么没了
+# （23:17 日志还写着「磁盘快照：有 3 项」，23:23 就变成「无」）。
 rt2.clear_plan()
-expect("清空清单 → 文件被删除", not plan_file.exists())
+expect("显式清空（clear_plan）→ 文件撤下", not plan_file.exists())
 expect("清空清单 → plan 与 meta 都空", rt2.plan is None and rt2.plan_meta == {})
+
+# 备份断言：先**造一份在盘上**再清（上面那一步磁盘本来就可能是空的，
+# 空的没什么可备份，也就没有 .bak —— 不能拿它当判据）。
+_b2 = Plan()
+_b2.add(PlanItem(kch_id="K2", kcmc="线性代数"))
+_b2.add(PlanItem(kch_id="K3", kcmc="大学英语"))
+S.save_plan_file(_b2, semester="2026-2027|1")
+rt2.clear_plan()
+_bak_file = plan_file.with_name(plan_file.name + ".bak")
+expect("⭐ 撤下的那份留了备份（.bak 里完整躺着 2 项，改回 plan.json 就能救回）",
+       _bak_file.exists()
+       and [i["kcmc"] for i in json.loads(_bak_file.read_text(encoding="utf-8"))["items"]]
+       == ["线性代数", "大学英语"],
+       f"实际 bak存在={_bak_file.exists()}")
+
+# 造一份「上次保存的数据」：磁盘 3 项、内存空 —— 就是**刚启动**那个样子
+_p7 = Plan()
+for _k in ("KA", "KB", "KC"):
+    _p7.add(PlanItem(kch_id=_k, kcmc="课" + _k))
+S.save_plan_file(_p7, semester="2026-2027|1")
+rt7 = S.Runtime()
+expect("现场：磁盘有 3 项、内存里没有清单（启动不自动恢复）",
+       rt7.snapshot_meta.get("count") == 3 and rt7.plan is None,
+       f"实际 snap={rt7.snapshot_meta} plan={rt7.plan!r}")
+
+rt7.set_plan(Plan())        # ← 就是它：一次「空清单同步」（撤掉最后一门课 / 界面空着提交）
+expect("⭐⭐ 空清单同步**不许**碰磁盘：3 项还在",
+       plan_file.exists() and rt7.snapshot_meta.get("count") == 3,
+       f"实际 exists={plan_file.exists()} snap={rt7.snapshot_meta}")
+expect("  内存那份确实变空了（只是没牵连磁盘）",
+       rt7.plan is None or not rt7.plan.items, f"实际 {rt7.plan!r}")
+expect("  版本号照旧 +1（乐观锁不能因此错位）", rt7.plan_rev == 1, f"实际 {rt7.plan_rev}")
+
+rt7.clear_plan()            # 显式清空才是清盘
+expect("⭐⭐ 只有显式清空才撤盘（clear_plan）", not plan_file.exists())
+_bak7 = json.loads(_bak_file.read_text(encoding="utf-8"))
+expect("  这次备份下来的是刚才那 3 项（不是更早的 2 项）",
+       [i["kcmc"] for i in _bak7["items"]] == ["课KA", "课KB", "课KC"],
+       f"实际 {[i['kcmc'] for i in _bak7['items']]}")
 
 # --- 跨学期：清单作废并告知用户 ---------------------------------------------
 rt3 = S.Runtime()

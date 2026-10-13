@@ -197,10 +197,15 @@ const PROBE = `(() => {
     check('⭐ 选择器渲染出来了', !!(info && info.visible && !info.missing), JSON.stringify(info));
     check('⭐ 它在「3 抢课清单」卡片里、与「抢到一门即停」同一行',
       !!(info.inPlanCard && info.sameRowAsStopFirst), JSON.stringify(info));
-    check('⭐ 两个选项就是「串行」与「轮流发送」',
-      JSON.stringify(info.options) === '["serial","round_robin"]'
-      && /串行/.test(info.optionText[0]) && /轮流发送/.test(info.optionText[1]),
-      JSON.stringify(info.optionText));
+    // ⚠️ 判据按 **value** 认（`round_robin` / `serial`），文案只做「包含」判断。
+    //    原来这里写死了「第 0 个是串行、第 1 个是轮流发送」—— HTML 里两个选项后来
+    //    都带上了「（适用于…）」的解释、顺序也按「默认项在前」排，这条断言就一直红着
+    //    （2026-10-12 发现并改成结构判据。功能一直是对的，是断言写死了文案）。
+    const _vals = (info.options || []).join(',');
+    check('⭐ 两个选项就是「串行」与「轮流发送」（按 value 认，文案允许带解释）',
+      _vals === 'round_robin,serial'
+      && /串行/.test(info.optionText.join(' ')) && /轮流发送/.test(info.optionText.join(' ')),
+      `${_vals} | ${JSON.stringify(info.optionText)}`);
     check('⭐ 默认是串行（保持旧行为，用户不动它就不会变）',
       info.value === 'serial', info.value);
     check('   旁边有「什么时候该选哪个」的说明（不是只给术语）',

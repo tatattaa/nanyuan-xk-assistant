@@ -126,6 +126,23 @@ const PROBE = `(() => {
     cardHasSearch: !!(card && card.querySelector && card.querySelector('#kw, #btnSearch')),
     stepNo: (() => { const s = hdr && hdr.querySelector('.step'); return s ? s.textContent.trim() : ''; })(),
     isLastInHeader: hdr ? hdr.lastElementChild === b : false,
+    // ⭐ 2026-10-12：标题栏右侧现在是一**组**按钮（📂 上次数据 / ✕ 取消查看 / 🔄 刷新），
+    //    「上次数据」不再排最后、也不再自己贴住右边缘。所以位置判据换成两条**结构**判定：
+    //      · afterTitle —— 它确实在标题文字**右侧**（不是挤在标题左边）
+    //      · lastVisibleRightGap —— 这一组按钮里**最后一个可见的**贴住右边缘
+    //    这样以后再往这排里加按钮，这条断言不用再改（别再写死「谁是最后一个」）。
+    afterTitle: (() => {
+      const t = hdr && hdr.querySelector('.step');
+      return !!(t && b.getBoundingClientRect().left > t.getBoundingClientRect().right);
+    })(),
+    lastVisibleRightGap: (() => {
+      if (!hdr) return null;
+      const vis = Array.from(hdr.children).filter(
+        (x) => x.tagName === 'BUTTON' && x.style.display !== 'none'
+          && x.getBoundingClientRect().width > 0);
+      if (!vis.length) return null;
+      return Math.round(hr.right - vis[vis.length - 1].getBoundingClientRect().right);
+    })(),
     sharesRowWithSearch: !!(hdr && hdr.querySelector && hdr.querySelector('#btnSearch')),
     rightGap: Math.round(hr.right - br.right),
     isPrimary: b.classList.contains('primary'),
@@ -210,10 +227,11 @@ const PROBE = `(() => {
     check('⭐ 而且就是「搜索课程」这张卡片的标题栏（卡片里装着搜索框）',
       !!(info && info.cardHasSearch),
       `cardHasSearch=${info && info.cardHasSearch}｜headerText=「${info && info.headerText}」`);
-    check('⭐ 在标题栏里排**最后**（即标题文字右侧）',
-      !!(info && info.isLastInHeader), JSON.stringify(info));
-    check('⭐ 贴住标题栏右边缘（≤24px = 16px 内边距 + 余量）',
-      !!(info && info.rightGap >= 0 && info.rightGap <= 24), info && String(info.rightGap));
+    check('⭐ 在标题文字**右侧**（标题栏里，不是挤在标题左边）',
+      !!(info && info.afterTitle), JSON.stringify({ afterTitle: info && info.afterTitle }));
+    check('⭐ 这一排按钮（📂/✕/🔄）最后那个贴住标题栏右边缘（≤24px = 16px 内边距 + 余量）',
+      !!(info && info.lastVisibleRightGap >= 0 && info.lastVisibleRightGap <= 24),
+      info && String(info.lastVisibleRightGap));
     check('  确认已**不在**搜索按钮那一行（旧位置）',
       !!(info && !info.sharesRowWithSearch), JSON.stringify(info));
     check('文案带门数，一眼看得出能拿到多少',
@@ -288,7 +306,7 @@ const PROBE = `(() => {
     console.log(`   假教务选课期：${await setPeriod(true)}`);
     const info4 = await waitShown(true, 15);
     check('⭐ 按钮回来了（位置不变，仍在标题栏右侧）',
-      !!(info4 && info4.shown && info4.isLastInHeader && info4.inHeaderOfCard),
+      !!(info4 && info4.shown && info4.afterTitle && info4.inHeaderOfCard),
       JSON.stringify(info4));
 
     // ---- ⑤ 清掉会话（状态未知）→ 也是隐藏 ----

@@ -7,14 +7,66 @@
 
 // ---------- 常量 ----------
 
-//: ⭐ 「抢课」单项的尝试次数上限（2026-10-01 由 50 下调到 20）。
+//: ⭐ 「抢课」单项的尝试次数上限 —— **按派发方式取值**（2026-10-13 用户拍板）。
 //:
-//: 🔴 这是 `engine/plan.py::MAX_ATTEMPTS` 的**镜像**：前端零构建、没法 import 后端，
+//: · 串行（`serial`）      `MAX_ATTEMPTS`    = 20
+//: · 轮流发送（`round_robin`）`MAX_ATTEMPTS_RR` = 31
+//:   为什么要给到 31：轮流模式下未开放的耐心是 60 秒、节拍 2 秒 → 30 轮，
+//:   留 1 次余量（详见 `engine/plan.py::MAX_ATTEMPTS_ROUND_ROBIN` 的说明）。
+//:
+//: 🔴 这两行是 `engine/plan.py::MAX_ATTEMPTS` / `MAX_ATTEMPTS_ROUND_ROBIN`
+//:    以及 `max_attempts_for_mode()` 的**镜像**：前端零构建、没法 import 后端，
 //:    所以只能各写一份。**改一处必须改另一处**（与 58px 行高那对的纪律相同）。
 //:
 //: ⚠️ 它只管「抢课」。将来「蹲课」（蹲退课名额）的时间尺度是小时级，
 //:    不要图省事把这个数调大 —— 那会把抢课也一起拖长。
 const MAX_ATTEMPTS = 20;
+const MAX_ATTEMPTS_RR = 31;
+
+//: 「教务未开放」的耐心（秒），同样是镜像：权威在
+//: `engine/runner.py::NOT_OPEN_GRACE_S`（轮流 60）/ `SERIAL_NOT_OPEN_GRACE_S`（串行 30），
+//: 取用入口 `not_open_grace_for_mode()`。🔴 **改一处必须改另一处** ——
+//: 它出现在「派发方式」的说明文字里，说错了就是在骗用户。
+//: （这两行只用于**显示**；真正的收口由后端计时决定。）
+const NOT_OPEN_GRACE_SERIAL_S = 30;
+const NOT_OPEN_GRACE_ROUND_ROBIN_S = 60;
+
+/* 当前派发方式（**界面值**，也就是即将提交给后端的那一个）。
+   ⚠️ 前端不认识这个下拉时（后端太旧）也回 `round_robin` —— 与
+   `engine/plan.py::normalize_retry_mode()` 的兜底方向一致。 */
+function currentRetryMode() {
+  return ($('optRetryMode') || {}).value || 'round_robin';
+}
+
+/* 这个派发方式下「抢课」的次数上限。镜像后端 `max_attempts_for_mode()`。 */
+function maxAttemptsForMode(mode) {
+  return (mode || 'round_robin') === 'round_robin' ? MAX_ATTEMPTS_RR : MAX_ATTEMPTS;
+}
+
+/* 这个派发方式下「等教务开放」的耐心（秒）。镜像后端 `not_open_grace_for_mode()`。 */
+function notOpenGraceForMode(mode) {
+  return (mode || 'round_robin') === 'round_robin'
+    ? NOT_OPEN_GRACE_ROUND_ROBIN_S : NOT_OPEN_GRACE_SERIAL_S;
+}
+
+/* 把清单里每一项的 `max_attempts` 对齐到**当前派发方式**的上限。
+ *
+ * ⭐ 为什么需要它（「界面显示值 = 执行值」这条纪律的直接产物）：
+ *    次数上限**不是**用户逐项拨出来的（界面上没有这个控件），它完全由模式决定。
+ *    所以模式一变，清单里所有项的值都必须跟着变 —— 否则会出现
+ *    「界面写着 20，实际按 31 跑」（或反过来），这正是本项目最忌讳的撒谎。
+ *
+ * ⚠️ 只动**正**数：`max_attempts <= 0` 是「蹲课按时间不按次数」的既有信号（-1），别碰。
+ * ⚠️ 返回「改了几项」，调用方据此决定要不要重画（没变就别白重画一遍）。
+ */
+function applyModeAttempts() {
+  const cap = maxAttemptsForMode(currentRetryMode());
+  let n = 0;
+  for (const p of S.plan) {
+    if (p.max_attempts > 0 && p.max_attempts !== cap) { p.max_attempts = cap; n++; }
+  }
+  return n;
+}
 
 //: ⭐ 版本号与免责声明（2026-10-02）。
 //:
@@ -484,7 +536,9 @@ async function refreshState(opts) {
         cxbj: it.cxbj || '0',
         fxbj: it.fxbj || '0',
         priority: it.priority || 0,
-        max_attempts: it.max_attempts || MAX_ATTEMPTS,
+        // ⚠️ 这里只是**兜底**（后端没给这个字段时才用）；真正的对齐由下面那句
+        //    `applyModeAttempts()` 统一做（等 `retry_mode` 定下来之后）。
+        max_attempts: it.max_attempts || maxAttemptsForMode(currentRetryMode()),
         interval_ms: it.interval_ms || 800,
         // 单项时间预算（秒，0 = 不限）。原样带回，别在这次「状态→本地副本」的
         // 往返里把它丢了 —— 丢了就等于用户的设置被静默重置。
@@ -501,6 +555,9 @@ async function refreshState(opts) {
         const sel = $('optRetryMode');
         if (sel && sel.value !== s.retry_mode) sel.value = s.retry_mode;
       }
+      // ⭐ 模式定下来之后，立刻把每项的次数上限对齐到该模式（2026-10-13）——
+      //    落盘那份可能是用另一种模式存的（20 / 31），不对齐就会「界面显示 20 实际按 31 跑」。
+      applyModeAttempts();
       renderModeHint();
       renderPlan();
       renderTimetable();             // 清单内容变了，课表上「待选」那层也要跟着变
@@ -2086,6 +2143,16 @@ function applyJieTime(map) {
  *    pending  —— 待选：来自抢课清单，还没抢到。
  *    三者并存，「已选」不会被「已抢」取代 —— 已抢是**新增**的一类。
  */
+/* 一组时段（slots）的签名 —— 只用来判「两个班的排课是不是同一片节次」。
+   刻意把周次也编进去：`周二 3-5节{1-5周}` 与 `周二 3-5节{6-17周}` 是两回事，
+   前者不能被后者去重掉。 */
+function slotsSig(slots) {
+  return (slots || [])
+    .map((s) => `${s.weekday}-${s.start}-${s.end}-${(s.weeks || []).join('.')}`)
+    .sort()
+    .join('|');
+}
+
 function timetableEntries() {
   const out = [];
   for (const c of S.selected) {
@@ -2095,9 +2162,23 @@ function timetableEntries() {
       kcmc: c.kcmc, meta: c.jsxx, addr: c.jxdd_text, slots: c.slots || [],
     });
   }
+  // ⭐ 清单的「待选」那一层：同一门课押了多个班时，**时段完全相同的只画一块**
+  //    （2026-10-13 放开同课多班后必须做）：
+  //    同一门课的多个教学班经常排在同一片节次，不去重就会在同一个格子里
+  //    叠出两三块一模一样的色块 —— 看起来像冲突，其实只是同一个时段被数了两遍。
+  //    ⚠️ 时段**不同**的班照常各画一块：抢到哪个班这门课就落在哪个时段，
+  //    藏起来会让用户看不到自己到底押了什么。
+  const seenSig = new Map();     // kch_id -> Set(时段签名)
   for (const p of S.plan) {
+    const sig = slotsSig(p.slots);
+    if (sig) {
+      const per = seenSig.get(p.kch_id) || new Set();
+      if (per.has(sig)) continue;      // 同课同时段 → 跳过，别重复画
+      per.add(sig);
+      seenSig.set(p.kch_id, per);
+    }
     out.push({
-      kind: 'pending', key: p.do_id || p.kch_id, kch_id: p.kch_id,
+      kind: 'pending', key: planKey(p), kch_id: p.kch_id,
       kcmc: p.kcmc, meta: p.jsxx, addr: p.jxdd || '', slots: p.slots || [],
     });
   }
@@ -2140,7 +2221,11 @@ function markOf(key) {
      只按 do_id 比，就会出现「明明已经加进清单了，按钮还是『+ 加入』」，
      用户再点一次反而是把它**移除**（按钮是切换语义）→ 实打实的界面撒谎。
      离线数据更极端：后端已把 do_id 清空（根本不该拿作废令牌去比）。
-   退路保持原样：能比 do_id 就比 do_id，都没有才退回按课程号（铁律 #6 保证一门课只押一个班）。 */
+   退路保持原样：能比 do_id 就比 do_id，都没有才退回按课程号。
+   ⚠️ 这条退路在「同课押多班」下会**偏保守**（只要这门课还有班在清单里就算「已加入」）——
+   可以接受：走到这条退路的前提是**这个候选连 jxb_id / do_id 都没有**（教务没给），
+   此时宁可按「这门课已经押了」显示，也好过让用户以为没加过而重复点。
+   实际两条路都有身份：实时数据有 do_id+jxb_id，离线数据有 jxb_id（后端只清 do_id）。 */
 function isInPlan(jxb, kch) {
   return S.plan.some((p) => {
     if (p.jxb_id && jxb.jxb_id) return p.jxb_id === jxb.jxb_id;
@@ -2790,8 +2875,9 @@ function renderClassRows(ex) {
       if (inPlan) {
         cls = 'added';
         label = '✓ 已加入';
-        tip = '这个教学班已在抢课清单里 —— 再点一次即可从清单移除。'
-            + '想换班直接点同一门课的其他教学班（会自动替换，同一门课只押一个班）';
+        tip = '这个教学班已在抢课清单里 —— 再点一次只把这**一个班**移出清单。'
+            + '同一门课可以押多个班（多几个中签机会）：抢到其中任意一个班后，'
+            + '这门课的其他班会自动跳过。';
       } else if (mark === 'hard') {
         cls = 'conflict';
         label = '+ 加入（与已选撞）';
@@ -2841,14 +2927,19 @@ function renderClassRows(ex) {
 
   box.querySelectorAll('button[data-k]').forEach((b2) => {
     b2.onclick = () => {
-      const j = items[parseInt(b2.dataset.k, 10)];
+      const ki = parseInt(b2.dataset.k, 10);
+      const j = items[ki];
       if (!j) return;
+      // 这个班在冲突表里的键（与 renderClassRows 里算的 key 必须完全一致）
+      const candKey = j.do_id || `${kch}-${ki}`;
       // 同一个按钮两种语义：已在清单里 → 再点就是**移除**；否则加入。
       // 判据用 isInPlan（跟按钮文案同源），保证「看到什么就点什么」不会错位。
       if (isInPlan(j, kch)) {
-        removeFromPlan(kch, (S.courses[i] || {}).kcmc || kch);
+        // ⭐ 只删**这一个班**（2026-10-13 起清单允许同课多班）：
+        //    do_id 优先，离线数据没有 do_id 就退回 jxb_id，最后才按课程号。
+        removeFromPlan(j.do_id || j.jxb_id || kch, (S.courses[i] || {}).kcmc || kch);
       } else {
-        addToPlan(S.courses[i], j);
+        addToPlan(S.courses[i], j, candKey);
       }
     };
   });
@@ -2891,12 +2982,15 @@ async function commitPlan() {
    若它已经是陈旧的，这一次提交就会把服务端那份**整个盖掉**。
    只在极早期还没拿到版本号时（S.planRev === null）才不带。 */
 function planBody(startAt) {
+  // ⭐ 次数上限是**由派发方式决定的派生值**，所以每次组装请求体前都对齐一遍 ——
+  //    这样「开始抢课」那条路（不经过 `syncPlan()`）也拿不到错的值。
+  applyModeAttempts();
   const b = {
     items: S.plan,
     stop_on_first_win: $('optStopFirst').checked,
     // 派发方式（serial / round_robin）。⚠️ 它必须在**启动那一刻**跟着 plan 一起提交：
     // 后端是拿这个 Plan 去跑的，界面上改了但没提交等于没改（会和界面显示不一致）。
-    retry_mode: ($('optRetryMode') || {}).value || 'round_robin',
+    retry_mode: currentRetryMode(),
     start_at: startAt || '',
   };
   if (S.planRev !== null) b.base_version = S.planRev;
@@ -2919,13 +3013,19 @@ function renderModeHint() {
     return;
   }
   const rr = ($('optRetryMode') || {}).value === 'round_robin';
+  // ⭐ 把「单项次数上限」也写进来（2026-10-13）：它跟着模式走（轮流 31 / 串行 20），
+  //    而清单里那一行显示的值必须与这里说的一致 —— 用户才有依据判断「够不够」。
   el.innerHTML = rr
     ? '<strong>轮流发送</strong>：每回合给清单里每一项各发一个请求，'
       + '<strong>不等上一发回应</strong>就发下一项 —— 教务卡顿、某一发迟迟不回时，'
       + '其余课程照样能先提交一遍，不会一起干等。<br>'
+      + `<span class="muted">单项最多尝试 <strong>${MAX_ATTEMPTS_RR}</strong> 次</span>；`
+      + `未开放时会先等最多 <strong>${notOpenGraceForMode('round_robin')} 秒</strong>（这段空转不计入次数）。<br>`
       + '代价：开抢瞬间火力是摊开的（不是集中赌第一门）。'
       + '若只押一门势在必得的课，用「串行」更划算。'
     : '<strong>串行</strong>：第 1 项抢到（或判定失败）才轮到第 2 项，火力集中在最优先的课上。<br>'
+      + `<span class="muted">单项最多尝试 <strong>${MAX_ATTEMPTS}</strong> 次</span>；`
+      + `未开放时最多等 <strong>${notOpenGraceForMode('serial')} 秒</strong>。<br>`
       + '⚠️ 但教务高峰很卡时，某一发请求迟迟不回来会把后面所有课一起冻住 —— '
       + '这种情况下改用「轮流发送」。';
 }
@@ -2949,10 +3049,27 @@ async function handlePlanConflict(e) {
 }
 
 /* 把本地清单推给后端。
-   ⚠️ 抢课运行中绝不动后端 plan（会把正在跑的计划替换掉），见 commitPlan 的注释。 */
+   ⚠️ 抢课运行中绝不动后端 plan（会把正在跑的计划替换掉），见 commitPlan 的注释。
+
+   🔴 **空清单不发请求**（2026-10-12 修的真实数据丢失事故）：
+      「内存里的清单是空的」和「用户要把磁盘那份清掉」是两件事。启动后内存清单
+      **本来就是空的**（用户要求不自动恢复清单，磁盘那份只当素材），
+      这时撤掉最后一门课、或界面空着走一次同步，请求里就是 `items: []` ——
+      后端按旧语义会**把磁盘上那份悄悄删掉**（用户攒的清单就这么没了，还查无可查）。
+      现在后端也不再接受「空清单 = 删盘」了，这里再挡一道是**双保险**：
+      真要清磁盘只有一条路 ——「清空」按钮 → `POST /api/plan/clear`（带二次确认）。 */
 async function syncPlan() {
   if (S.running) return;
+  if (!S.plan.length) {
+    renderPlan();
+    renderTimetable();
+    return;
+  }
   try {
+    // ⭐ 提交前把每项的次数上限对齐到当前模式。放在这里（而不是各处调用点）是因为
+    //    `syncPlan()` 是「本地清单 → 后端」的**唯一漏斗** —— 只要守住它，
+    //    就不会出现「界面显示 20 / 后端按 31 跑」这种两套口径。
+    applyModeAttempts();
     const r = await api('POST', '/api/plan', planBody(''));
     S.mutex = r.mutex || [];
     // 把服务端的新版本号记下来，后续提交都用它 —— 不回写的话，
@@ -2970,7 +3087,18 @@ async function syncPlan() {
   renderTimetable();
 }
 
-const planKey = (p) => p.do_id || p.kch_id;
+/* 清单项的稳定键（冲突标注、清单去重、课表条数都用它）。
+   ⭐ **优先 `jxb_id`**（教学班的稳定 id）：
+     · `do_id` 是每次查询重新下发的一次性令牌（铁律 #5），同一个班刷新前后就换了一个；
+     · 离线数据里 `do_id` 已被后端清空（作废令牌不带）；
+     · 2026-10-13 起清单允许**同课押多班** → 只退回 `kch_id` 会让同课两班共用一个键
+       （冲突结论互相覆盖、删一项会认错对象）。`jxb_id` 才是唯一能区分两个班的稳定标识。
+
+   ⚠️ 写成**函数声明**（不是 `const` 箭头函数）：`timetableEntries()` 在文件里出现得更早，
+   用 const 会踩「暂时性死区」（函数体执行时变量还没初始化）。函数声明会提升，顺序无所谓。 */
+function planKey(p) {
+  return p.jxb_id || p.do_id || p.kch_id;
+}
 
 async function refreshPlanConflicts() {
   if (!S.plan.length) { renderTimetable(); renderPlan(); return; }
@@ -2984,22 +3112,44 @@ async function refreshPlanConflicts() {
   renderPlan();
 }
 
-function addToPlan(course, jxb) {
+/* 把一个教学班加进抢课清单。
+
+   ⭐ 2026-10-13 起**同课不同班可共存**（原来的铁律 #6「同一门课只押一个班」已作废）：
+     同一门课的各班名额分布不同、余量随时在变，多押几个班 = 多几个中签机会。
+     抢到一个班之后，同一门课的其他班由**引擎**自动跳过
+     （`runner::_skip_after_win` 规则 ①，抢课/蹲课都跳）—— 界面只管「能不能加」，
+     「抢到一个就收手」不归这里管。
+
+   `candKey` = 这个候选在冲突表里的键（`renderClassRows` 算出来的 `do_id || kch-k`）。
+   传它是因为离线数据没有 do_id，冲突表用的是 `kch-k` 这种下标键，
+   不传的话「为什么冲突」那条提示永远取不到（旧写法就是 `do_id || kch`）。 */
+function addToPlan(course, jxb, candKey) {
   const kch = course.kch_id || course.kch || '';
   const t = currentTab();
   const ob = S.snapBucket;      // 非空 = 现在看的是**落盘数据**（未开放期）
-  const key = jxb.do_id || kch;
+  const key = candKey || jxb.do_id || kch;
   const lv = levelOf(key);
   const info = S.conflicts[key];
 
-  // 铁律 #6：同一门课只押一个班 → 先移除同课程的旧项
-  S.plan = S.plan.filter((p) => p.kch_id !== kch);
+  // 同一个教学班不重复加（do_id 优先；没 do_id 退回 jxb_id —— 离线数据只能靠它认）。
+  // ⚠️ 判据**不能**用 kch_id：那等于「同课只能一个班」，正是这次放开的东西。
+  const dup = (p) => {
+    if (jxb.do_id) return p.do_id === jxb.do_id;
+    if (jxb.jxb_id) return p.jxb_id === jxb.jxb_id;
+    return false;
+  };
+  if (S.plan.some(dup)) return false;
+
+  // 这门课在清单里已经押了几个班（日志要交代「第 N 个班 + 抢到一个就收手」）
+  const sameCourse = S.plan.filter((p) => p.kch_id === kch).length;
+
   S.plan.push({
     kch_id: kch,
     do_id: jxb.do_id || '',
     // 教学班的**稳定** id。do_id 是每次查询都会重新下发的一次性加密令牌，
     // 抢课过程中令牌过期要「重新绑定同一个班」，只能靠 jxb_id 认回它 ——
     // 少了这个，刷新时就可能顺手换到别的班，等于擅自改了用户的选择。
+    // ⭐ 同课押多班时它还是「清单里这两个班谁是谁」的唯一标识（见 planKey）。
     jxb_id: jxb.jxb_id || '',
     // ⭐ 类别代码 / 板块下标。两者都必须带：kklxdm 会重复（两个板块课都是 06），
     //    只存 kklxdm 的话加「大英一」的课会查到「大学体育」板块去。
@@ -3014,7 +3164,9 @@ function addToPlan(course, jxb) {
     cxbj: course.cxbj || '0',
     fxbj: course.fxbj || '0',
     priority: S.plan.length,
-    max_attempts: MAX_ATTEMPTS,
+    // ⭐ 次数上限跟着**当前派发方式**给（串行 20 / 轮流 31，2026-10-13 用户拍板）。
+    //    后端入库时会再按 `retry_mode` 夹一道（防呆），两处同源。
+    max_attempts: maxAttemptsForMode(currentRetryMode()),
     interval_ms: 800,
     precheck: true,
     slots: jxb.slots || [],     // 课表画「待选」那一层、以及判互斥都要用
@@ -3022,13 +3174,20 @@ function addToPlan(course, jxb) {
 
   const timeTip = (jxb.sksj_text || jxb.sksj || '').replace(/<br\s*\/?>/gi, ' / ');
   const why = info && info.hits.length ? '：' + info.hits[0].detail : '';
+  // 同课第 2 个班起，把「这是一门课的备选班」说清楚 ——
+  // 不交代的话用户会以为课表/清单里多了两门课。
+  const nth = sameCourse ? `（同一门课的**第 ${sameCourse + 1} 个班**）` : '';
   if (lv === 'hard') {
-    logLine(`⚠ 已加入（与已有安排时间冲突）：${course.kcmc || kch}（${timeTip}）${why}` +
+    logLine(`⚠ 已加入${nth}（与已有安排时间冲突）：${course.kcmc || kch}（${timeTip}）${why}` +
             `\n   → 冲突不拦；抢课时若同节次的其他课先抢到，本项会自动跳过`, 'warn');
   } else if (lv === 'soft') {
-    logLine(`⚠ 已加入（节次重叠、周次错开）：${course.kcmc || kch}（${timeTip}）${why}`, 'warn');
+    logLine(`⚠ 已加入${nth}（节次重叠、周次错开）：${course.kcmc || kch}（${timeTip}）${why}`, 'warn');
   } else {
-    logLine(`已加入清单：${course.kcmc || kch}（${timeTip}）`, 'ok');
+    logLine(`已加入清单${nth}：${course.kcmc || kch}（${timeTip}）`, 'ok');
+  }
+  if (sameCourse) {
+    logLine(`   ⓘ 同一门课现在押了 ${sameCourse + 1} 个班：抢到**任意一个**班之后，`
+      + '这门课的其他班会自动跳过（教务规定一门课只能选一个教学班）。', 'info');
   }
   // 离线加入必须**主动交代**「这不是实时数据、令牌也还没拿到」——
   // 界面不能因为点了有反应就让用户以为已经万事俱备。
@@ -3045,18 +3204,31 @@ function addToPlan(course, jxb) {
   return true;
 }
 
-/* 从抢课清单里移除一门课。
+/* 从抢课清单里移除**一个教学班**。
  *
- * 按 **kch_id** 移除，不是按 do_id —— 铁律 #6 保证同一门课在清单里只有一个班，
- * 所以课号就是这一项的唯一标识；用 do_id 反而会在「令牌刚换过、前端手中那份已过期」
- * 时匹配不上。返回是否真的移除了（没这项就返回 false，不重复刷日志）。
+ * ⚠️ 不能按 kch_id 移除 —— 那会一次删掉同一门课的所有班（2026-10-13 起清单允许同课多班）。
+ *    与 `removeFromWait` 完全同构：优先按 `do_id` 匹配（实时数据），
+ *    再退到 **`jxb_id`**（稳定 id —— 离线数据的 do_id 是空的，只能靠它认回那个班），
+ *    最后才按 `kch_id` 匹配（且只删第一项，保留同课其他班）。
+ * 返回是否真的移除了（没这项就返回 false，不重复刷日志）。
  */
-function removeFromPlan(kch, label) {
+function removeFromPlan(key, label) {
   const before = S.plan.length;
-  S.plan = S.plan.filter((p) => p.kch_id !== kch);
+  if (!key) return false;
+  let idx = S.plan.findIndex((p) => p.do_id && p.do_id === key);
+  if (idx < 0) idx = S.plan.findIndex((p) => p.jxb_id && p.jxb_id === key);
+  if (idx < 0) idx = S.plan.findIndex((p) => p.kch_id === key);
+  if (idx < 0) return false;
+  S.plan.splice(idx, 1);
   if (S.plan.length === before) return false;
   S.plan.forEach((p, k) => { p.priority = k; });   // 顺序即优先级，删完要重排
-  logLine(`已从清单移除：${label || kch}`, 'info');
+  logLine(`已从清单移除：${label || key}`, 'info');
+  // ⚠️ 删到空时**必须交代一句**（2026-10-12 立）：现在「清单空」不会去动磁盘
+  //    上那份（那是「上次保存的数据」素材），不说明的话用户会以为磁盘也清了。
+  if (!S.plan.length) {
+    logLine('清单已空；磁盘上「上次保存的数据」没有被动过'
+      + '（要连它一起清掉，点右侧「清空」）', 'info');
+  }
   rerenderExpanded();                              // 教学班行的「✓ 已加入」立刻翻回「+ 加入」
   commitPlan().catch((e) => logLine('清单刷新失败：' + e.message, 'err'));
   return true;
@@ -3215,7 +3387,8 @@ function renderPlan() {
     b.onclick = () => {
       const i = parseInt(b.dataset.del, 10);
       const p = S.plan[i];
-      if (p) removeFromPlan(p.kch_id, p.kcmc);   // 与教学班列表的「再点一次移除」同一套逻辑
+      // 与教学班列表的「再点一次移除」同一套逻辑：**只删这一个班**，不是整门课。
+      if (p) removeFromPlan(planKey(p), p.kcmc);
     };
   });
   box.querySelectorAll('button[data-up]').forEach((b) => {
@@ -3232,14 +3405,43 @@ function renderPlan() {
   });
 }
 
-$('btnClearPlan').onclick = () => {
+$('btnClearPlan').onclick = async () => {
+  // 🔴 **二次确认**（2026-10-12 立）：这个按钮会连**磁盘上那份 `plan.json`** 一起撤掉，
+  //    而它原先是一键直达、零确认 —— 手滑一下就没了。
+  //    文案必须把「会动磁盘」「备份留在哪」都说清楚，用户才知道点下去会发生什么。
+  const n = S.plan.length;
+  const diskN = (S.snapshot && S.snapshot.count) || 0;
+  const lines = ['确定清空抢课清单？'];
+  if (n) lines.push(`· 界面上这 ${n} 项会被清掉，之后要重新添加`);
+  if (diskN) lines.push(`· 磁盘上还存着「上次保存的数据」${diskN} 项，也会一起撤掉`);
+  if (!n && !diskN) lines.push('（现在界面和磁盘上那份都是空的）');
+  lines.push('· 磁盘文件不会直接销毁：会留一份 plan.json.bak，需要时能捞回来');
+  if (!confirm(lines.join('\n'))) {
+    logLine('已取消「清空」', 'info');
+    return;
+  }
+  const btn = $('btnClearPlan');
+  if (btn) btn.disabled = true;
   S.plan = [];
   S.mutex = [];
   renderPlan();
   renderTimetable();
-  syncPlan().catch(() => {});
+  try {
+    // ⭐ 走**独立**的清空接口：`POST /api/plan` 传空清单现在只清内存、不动磁盘，
+    //    能撤掉磁盘那份的只有这里（后端 `Runtime.clear_plan`）。
+    const r = await api('POST', '/api/plan/clear');
+    if (typeof r.plan_rev === 'number') S.planRev = r.plan_rev;
+    S.snapshot = null;
+    renderSnapshotBar();
+    logLine('清单已清空（磁盘上那份也撤下了，备份留在 plan.json.bak）', 'info');
+  } catch (e) {
+    logLine('清空清单失败：' + e.message, 'err');
+  } finally {
+    if (btn) btn.disabled = false;
+    // 拉一次真实状态：磁盘快照没了，「上次保存的数据」那条提示要跟着消失
+    refreshState().catch(() => {});
+  }
   refreshConflictsForExpanded().catch(() => {});
-  logLine('清单已清空', 'info');
 };
 
 // 学分条的 ↻ 用委托绑在容器上：渲染函数每次都会重建那个按钮，
@@ -3254,6 +3456,10 @@ $('creditBar').addEventListener('click', (e) => {
 //    界面显示就会与实际执行不一致。运行中该下拉是禁用的（见 applyState）。
 $('optRetryMode').addEventListener('change', () => {
   renderModeHint();
+  // ⭐ 派生值要先跟着走：**次数上限是由模式决定的**（串行 20 / 轮流 31）。
+  //    顺序要害：先对齐次数，再重画/同步 —— 反了就会先画出一版错的值。
+  applyModeAttempts();
+  renderPlan();
   if (S.running) return;          // 双保险：禁用之外再挡一次
   // ⚠️ 清单为空时**不提交**：POST /api/plan 传空清单会把落盘那份一并清掉
   //（`_persist_plan` 里「空清单 = 删文件」），而用户此刻只是在挑模式、
@@ -3528,9 +3734,10 @@ async function syncWait() {
 }
 
 /* 从搜索结果的教学班加进蹲课清单（蹲退课名额）。
-   ⚠️ 与抢课不同（2026-10-01 用户要求）：蹲课**允许同一节课的多个教学班**并存 ——
-   蹲的是「哪个班有人退课」，多押几个班等于多几个中签机会。
-   所以判重按**教学班（do_id / jxb_id）**，不按课程号 kch_id（抢课铁律 #6 在这里不适用）。 */
+   ⚠️ 与抢课**同一口径**（抢课自 2026-10-13 起也放开了同课多班）：
+   一门课可以押多个教学班 —— 各班名额分布不同，多押几个班等于多几个中签机会。
+   所以判重按**教学班（do_id / jxb_id）**，不按课程号 kch_id。
+   拿到一个班之后其余班由引擎跳过（runner::_skip_after_win，抢课/蹲课都生效）。 */
 function addToWait(course, jxb) {
   const kch = course.kch_id || course.kch || '';
   // 同一教学班不重复加（do_id 优先；没 do_id 退回 jxb_id 判重），同课不同班可共存。

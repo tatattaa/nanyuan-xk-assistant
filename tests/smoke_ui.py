@@ -3,8 +3,8 @@
 ⚠️ 本套用例会**写状态**（POST /api/plan）且**末尾会 DELETE /api/session 清掉会话和清单**。
 所以默认打**隔离端口 8721**，并且显式拒绝打 8720（那是用户正在操作的实例）。
 
-⚠️ 2026-09-30 起抢课清单会**落盘**，所以「清掉清单」现在还会**删掉/覆盖磁盘上的清单文件**。
-   serve.py 已按端口隔离落盘目录，照下面的方式起隔离实例就不会碰到 8720 那份：
+⚠️ 2026-09-30 起抢课清单会**落盘**。serve.py 已按端口隔离落盘目录，照下面的方式
+   起隔离实例就不会碰到 8720 那份：
 
     python serve.py --port 8721 &          # → 落盘到 <项目根>/state/p8721/plan.json
     python tests/smoke_ui.py               # 默认就是 8721
@@ -15,7 +15,12 @@
     XK_STATE_DIR=/tmp/xk_test python serve.py --port 8721 &
     XK_STATE_DIR=off           python serve.py --port 8721 &   # 纯内存，不碰磁盘
 
-真要在 8720 上跑（会清掉当前会话与**磁盘上的那份清单**！）得显式放行：
+⭐ 2026-10-12 起：**`POST /api/plan` 传空清单不再动磁盘**（原来会顺手删掉
+   `plan.json`，用户攒的清单因此丢过一次）。所以本脚本末尾那次「清空清单」的收尾
+   只清内存，磁盘那份会原样保留。真要清盘走 `POST /api/plan/clear`（= 界面「清空」+ 二次确认），
+   撤下的那份还会留 `.bak`。详见 `tests/smoke_plan_clear.py`。
+
+真要在 8720 上跑（会清掉当前会话）得显式放行：
 
     XK_ALLOW_MAIN=1 python tests/smoke_ui.py
 
@@ -222,6 +227,44 @@ check("kklxdm 被如实带出（决定能否重新解析教学班）",
 check("interval_ms 被如实带出（决定重试节奏）",
       bool(items) and items[0].get("interval_ms") == 900,
       f"(interval_ms={items[0].get('interval_ms') if items else None})")
+
+# 11b. ⭐ 次数闸上限**按派发方式入库时归一**（2026-10-13 用户拍板：串行 20 / 轮流 31）
+#      为什么在服务端做这一道：次数上限决定「界面显示 20 还是 31」。若某个陈旧前端
+#      （静态文件按需读盘、可能缓存）给串行发来 31，就会变成「界面显示 X 实际跑 Y」。
+#      夹在**入库那一刻**，`/api/state` 回给前端的就是执行值 —— 两套口径不会分家。
+_rev = None
+
+
+def _post_plan(items, mode):
+    """提交一份清单，返回服务端**真正存下来**的 max_attempts 列表。"""
+    global _rev
+    body = {"items": items, "retry_mode": mode}
+    if _rev is not None:
+        body["base_version"] = _rev
+    s0, t0 = call("POST", "/api/plan", body)
+    d0 = json.loads(t0) if t0.strip().startswith("{") else {}
+    _rev = d0.get("plan_rev", _rev)
+    s1, t1 = call("GET", "/api/state")
+    d1 = json.loads(t1) if s1 == 200 else {}
+    return s0, [it.get("max_attempts") for it in (d1.get("items") or [])]
+
+
+s, mas = _post_plan([{"kch_id": "MA_RR", "kcmc": "轮流", "max_attempts": 99}], "round_robin")
+check("⭐ 轮流模式：超限的 99 被夹到 31", s == 200 and mas == [31], f"(HTTP {s}, max_attempts={mas})")
+
+s, mas = _post_plan([{"kch_id": "MA_S", "kcmc": "串行", "max_attempts": 99}], "serial")
+check("⭐ 串行模式：超限的 99 被夹到 20", s == 200 and mas == [20], f"(HTTP {s}, max_attempts={mas})")
+
+s, mas = _post_plan([{"kch_id": "MA_OK", "kcmc": "刚好", "max_attempts": 31}], "round_robin")
+check("⭐ 轮流模式：31 原样通过（没被夹成 20）", s == 200 and mas == [31], f"(max_attempts={mas})")
+
+s, mas = _post_plan([{"kch_id": "MA_DEF", "kcmc": "不给值"}], "round_robin")
+check("⭐ 不传 max_attempts → 用默认 20（≤31，不被夹）", s == 200 and mas == [20],
+      f"(max_attempts={mas})")
+
+s, mas = _post_plan([{"kch_id": "MA_WAIT", "kcmc": "蹲课信号", "max_attempts": -1}], "round_robin")
+check("⭐⭐ 负数（= 蹲课「按时间不按次数」的既有信号）**不许被夹**",
+      s == 200 and mas == [-1], f"(max_attempts={mas})")
 
 # 12. 无会话时时钟接口 → 应 400
 s, t = call("GET", "/api/clock")

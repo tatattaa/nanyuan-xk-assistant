@@ -140,7 +140,8 @@ async function connect(wsUrl) {
     console.log('\n③ removeFromPlan / removeFromWait 后按钮秒显翻回');
     const r3 = await ev(`(() => {
       const box = document.getElementById('cls-0');
-      removeFromPlan('KCH_1', '测试课');
+      // 抢课现在也允许同课多班 → 移除必须**精确到班**（这里按 do_id 认）
+      removeFromPlan('DO_1', '测试课');
       const afterPlan = box.querySelector('button[data-k]').textContent;
       // 蹲课允许同课不同班 → 移除要传 do_id（精确删这一个班）
       removeFromWait('DO_1', '测试课');
@@ -188,6 +189,59 @@ async function connect(wsUrl) {
     })()`);
     check('   清空前该班按钮是「✓ 已蹲」', r5.afterAdd === '✓ 已蹲', r5.afterAdd);
     check('⭐⭐ 点清空后按钮**同步**翻回「+ 蹲」', r5.afterClear === '+ 蹲', r5.afterClear);
+
+    // ---- ⑥ 抢课清单也允许「同课押多班」（2026-10-13 放开）------------------
+    // 用户拍板：同一门课的各班名额分布不同，多押几个班 = 多几个中签机会；
+    // 抢到一个班后其余班由**引擎**跳过（runner::_skip_after_win，在 smoke_e2e 6b/6c 里钉）。
+    // 这里只管界面这三件事：能不能加多个 / 删一个会不会误删同课别的班 / 课表会不会画重。
+    console.log('\n⑥ 抢课清单：同课押多班 + 精确删班 + 课表同课同时段只画一块');
+    const r6 = await ev(`(() => {
+      S.plan = [];
+      const course = { kch_id: 'KCH_9', kcmc: '多班课', kklxdm: '01', xf: '2.0', cxbj: '0', fxbj: '0' };
+      const slotA = [{ weekday: 1, start: 3, end: 5, weeks: [1,2,3], text: '周一 3-5节' }];
+      const slotB = [{ weekday: 4, start: 1, end: 2, weeks: [1,2,3], text: '周四 1-2节' }];
+      // 强约束：同课两个班默认是**同一时段**（大英一那种），第三个班换时段
+      addToPlan(course, { do_id: 'D9A', jxb_id: 'J9A', xf: '2.0', teacher_text: '甲',
+                          sksj_text: '周一 3-5节', is_full: false, yxzrs: 0, jxbrl: 50, slots: slotA });
+      addToPlan(course, { do_id: 'D9B', jxb_id: 'J9B', xf: '2.0', teacher_text: '乙',
+                          sksj_text: '周一 3-5节', is_full: false, yxzrs: 0, jxbrl: 50, slots: slotA });
+      const nAfterTwo = S.plan.length;
+      // 同一个班重复加 → 拒绝（识别靠 jxb_id/do_id，不是 kch_id）
+      addToPlan(course, { do_id: 'D9B', jxb_id: 'J9B', xf: '2.0', teacher_text: '乙',
+                          sksj_text: '周一 3-5节', is_full: false, yxzrs: 0, jxbrl: 50, slots: slotA });
+      const nAfterDup = S.plan.length;
+      // 同一门课、但**时段不同**的第三个班
+      addToPlan(course, { do_id: 'D9C', jxb_id: 'J9C', xf: '2.0', teacher_text: '丙',
+                          sksj_text: '周四 1-2节', is_full: false, yxzrs: 0, jxbrl: 50, slots: slotB });
+      const nAfterThree = S.plan.length;
+      const pend = () => timetableEntries().filter((e) => e.kind === 'pending').length;
+      const pendAll = pend();
+      // 精确删第一个班：同课另外两个班必须还在
+      const removed = removeFromPlan(planKey(S.plan[0]), '多班课');
+      return {
+        nAfterTwo, nAfterDup, nAfterThree,
+        keys: S.plan.map((p) => p.jxb_id),
+        pendAll,
+        pendAfterRemove: pend(),
+        removed,
+        planKeyPrefersJxb: planKey({ jxb_id: 'JBX', do_id: 'DOX', kch_id: 'KX' }),
+      };
+    })()`);
+    check('⭐⭐ 同课两个班都加进去了（各押一个中签机会）', r6.nAfterTwo === 2,
+      `实际 ${r6.nAfterTwo}`);
+    check('   同一个班重复加被拒绝（判重认的是 jxb_id/do_id，不是课程号）',
+      r6.nAfterDup === 2, `实际 ${r6.nAfterDup}`);
+    check('⭐⭐ 同课第三个班（时段不同）也能加', r6.nAfterThree === 3,
+      `实际 ${r6.nAfterThree}`);
+    check('⭐⭐ 课表「待选」层：同课**时段相同**的班只画一块（2 个班→1 块）',
+      r6.pendAll === 2, `时段相同两个班 + 时段不同一个班 → 应为 2 块，实际 ${r6.pendAll}`);
+    check('⭐ 按班删：只删这一个班，同课另外两个班还在',
+      r6.removed === true && r6.keys.join(',') === 'J9B,J9C',
+      JSON.stringify({ removed: r6.removed, keys: r6.keys }));
+    check('   删掉一个班后课表仍画 2 块（时段不同的那块没被误删）',
+      r6.pendAfterRemove === 2, `实际 ${r6.pendAfterRemove}`);
+    check('⭐ planKey 优先取 jxb_id（离线时 do_id 是空的，只能靠它区分同课两个班）',
+      r6.planKeyPrefersJxb === 'JBX', r6.planKeyPrefersJxb);
 
     check('全程没有 JS 未捕获异常', errors.length === 0, errors.slice(0, 3).join(' | '));
   } catch (e) {

@@ -17,6 +17,14 @@
 //      · `tab_index` / `kklxdm` **必须取自快照桶** —— 两个「板块课」的 kklxdm 都是 06，
 //        拿 -1 或只靠 kklxdm，开抢时会把「大英一」的课解析到「大学体育」板块去。
 //
+// ④ ⭐ 离线「同一门课押多个教学班」（2026-10-13 放开；原铁律「一门课只押一个班」作废）
+//    用户报的原话：「从落盘数据加课还是无法选多个教学班」→ 本段就是逐字复现：
+//      · 同课第二个班的按钮必须仍是「+ 加入」（不许因为同课已押就判成「已加入」）；
+//      · 点下去必须**新增**第二项，而不是把第一项顶掉 / 什么都不做；
+//      · 两项 kch_id 相同、jxb_id 不同；两个按钮同时显示「✓ 已加入」；
+//      · 再点第二个班 = 只删它自己，第一个班必须留着（按班删，不是按课删）。
+//    ⚠️ 夹具那门课必须 ≥2 个教学班 → 脚本会自动挑一门（见 pickCls）。
+//
 // 前置（缺一不可，脚本会自己检查前两条）：
 //   · 迷你假教务在跑：            python tests/mini_fake_jw.py 8799
 //   · 界面实例指向它、且磁盘上有 courses.json **与 classes.json**：
@@ -132,7 +140,13 @@ const chrome = spawn(CHROME, [
     // 不写死任何 id：夹具换了这套断言依然成立。
     const buckets = (cs0.buckets || []).slice()
       .sort((a, b) => (b.saved_at || 0) - (a.saved_at || 0));
-    const cls0 = (ks0.courses || [])[0] || {};
+    // ⭐ 优先挑一门「有 ≥2 个教学班」的课 —— 本轮要验的核心就是「同课押多班」，
+    //    默认取 courses[0] 可能撞上一门只有 1 个班的课，那样 ⑤ 段只能跳过。
+    //    前提是它的类别桶也在课程快照里（能切过去找到它），否则退回 courses[0]。
+    const pickCls = (ks0.courses || []).find((c) => Number(c.count || 0) >= 2
+      && buckets.some((b) => (b.kklxdm || '') === (c.kklxdm || '')
+        && (b.kklxmc || '') === (c.kklxmc || '')));
+    const cls0 = pickCls || (ks0.courses || [])[0] || {};
     const homeBucket = buckets.find((b) => (b.kklxdm || '') === (cls0.kklxdm || '')
       && (b.kklxmc || '') === (cls0.kklxmc || ''))
       || buckets.find((b) => (b.key || '').split('|')[1] === (cls0.kklxmc || ''));
@@ -371,6 +385,71 @@ const chrome = spawn(CHROME, [
       const logs4 = await ev(`document.getElementById('log').textContent`);
       check('  日志主动交代了「这是离线数据里加的」',
         String(logs4).includes('离线数据'), String(logs4).slice(-200));
+
+      // =====================================================================
+      console.log('\n⑤ ⭐⭐ 离线「同一门课押多个教学班」（2026-10-13 放开；原铁律已作废）');
+      // =====================================================================
+      // 用户报的原话：「从落盘数据加课还是无法选多个教学班」。
+      // 这条就是那个场景的**逐字复现**：同一个 kch_id 的第二个班必须能加进去，
+      // 而不是把第一个班顶掉、或者按钮直接不给点。
+      if (Number(cls0.count || 0) < 2) {
+        check(`  夹具这门课只有 ${cls0.count} 个教学班 → 本段跳过（换一门 ≥2 个班的课）`,
+          true, 'skip');
+      } else {
+        const btn1Before = await ev(`(() => { const b =
+          document.querySelector('#cls-${idx} button[data-k="1"]');
+          return b ? b.textContent.trim() : ''; })()`);
+        check('⭐ 同课第二个班的按钮仍是「+ 加入」（不许因为同课已押就判成已加入）',
+          String(btn1Before).includes('加入') && !String(btn1Before).includes('已加入'),
+          btn1Before);
+        await ev(`(() => { const b = document.querySelector('#cls-${idx} button[data-k="1"]');
+          return b ? (b.click(), true) : false; })()`);
+        let plan2 = null;
+        for (let i = 0; i < 25; i++) {
+          plan2 = await ev(`(S.plan || []).map((p) => ({kch_id: p.kch_id,
+            jxb_id: p.jxb_id, do_id: p.do_id, prio: p.priority}))`);
+          if (Array.isArray(plan2) && plan2.length >= 2) break;
+          await sleep(400);
+        }
+        console.log(`   S.plan(2) = ${JSON.stringify(plan2)}`);
+        check('⭐⭐ 离线数据里同一门课的**第二个班也能加进清单**（不是顶掉第一个）',
+          Array.isArray(plan2) && plan2.length === 2, JSON.stringify(plan2));
+        if (Array.isArray(plan2) && plan2.length === 2) {
+          check('⭐ 两项是同一门课（kch_id 相同）', plan2[0].kch_id === plan2[1].kch_id,
+            JSON.stringify(plan2.map((p) => p.kch_id)));
+          check('⭐⭐ 两项是**不同**的教学班（jxb_id 必须不同，否则就是加重复了）',
+            !!plan2[0].jxb_id && !!plan2[1].jxb_id
+              && plan2[0].jxb_id !== plan2[1].jxb_id,
+            JSON.stringify(plan2.map((p) => p.jxb_id)));
+        }
+        const btns = await ev(`Array.from(document.querySelectorAll('#cls-${idx} .cls-row'))
+          .map((r) => (r.querySelector('button[data-k]') || {}).textContent || '')
+          .map((t) => t.trim())`);
+        check('⭐⭐ 两个班的按钮**同时**显示「✓ 已加入」（第二个班加入不该把第一个班翻回「+ 加入」）',
+          Array.isArray(btns) && btns.filter((t) => t.includes('已加入')).length === 2,
+          JSON.stringify(btns));
+        const head5 = await ev(`(() => { const e = document.getElementById('cls-${idx}');
+          return e ? e.textContent.replace(/\\s+/g, ' ').trim().slice(0, 200) : ''; })()`);
+        check('⭐ 抬头写着「2 个已加入清单」（数字要对得上，不能是硬编码的 1）',
+          String(head5).includes('2 个已加入清单'), String(head5).slice(0, 160));
+        const logs5 = await ev(`document.getElementById('log').textContent`);
+        check('⭐ 日志交代了「同一门课现在押了 2 个班」+「抢到任意一个后其余班自动跳过」',
+          String(logs5).includes('同一门课现在押了 2 个班')
+          && String(logs5).includes('第 2 个班'), String(logs5).slice(-320));
+        // 再点一次第二个班 → 只删它，第一个班必须留着（按班删，不是按课删）
+        await ev(`(() => { const b = document.querySelector('#cls-${idx} button[data-k="1"]');
+          return b ? (b.click(), true) : false; })()`);
+        let plan3 = null;
+        for (let i = 0; i < 25; i++) {
+          plan3 = await ev(`(S.plan || []).map((p) => p.jxb_id)`);
+          if (Array.isArray(plan3) && plan3.length === 1) break;
+          await sleep(400);
+        }
+        check('⭐ 再点第二个班 = 只移除**它自己**，第一个班必须还在（按班删，不许按课删）',
+          Array.isArray(plan3) && plan3.length === 1
+            && !!plan2 && plan3[0] === plan2[0].jxb_id,
+          JSON.stringify({ plan3, first: plan2 && plan2[0] && plan2[0].jxb_id }));
+      }
     }
 
     check('全程没有未捕获异常', errors.length === 0, errors.slice(0, 2).join(' | '));

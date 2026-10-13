@@ -50,8 +50,13 @@ def expect(label, cond, detail=""):
 
 
 # 把等待时间压到测试能接受：语义不变，只是别让用例跑十几秒
+# ⚠️ 生产的耐心值先存下来再覆盖 —— 它们本身也是要钉住的约定
+#    （2026-10-13 用户拍板：串行 30 秒（旧方案）/ 轮流 60 秒，**按模式分开取**）。
+_PROD_NOT_OPEN_GRACE_S = R.NOT_OPEN_GRACE_S                   # 轮流那档
+_PROD_SERIAL_NOT_OPEN_GRACE_S = R.SERIAL_NOT_OPEN_GRACE_S      # 串行那档
 R.NOT_OPEN_RETRY_WAIT_S = 0.2
-R.NOT_OPEN_GRACE_S = 1.0        # 生产 30 秒；这里压到 1 秒，够跑完「卡在开放瞬间」
+R.NOT_OPEN_GRACE_S = 1.0        # 生产 60 秒（轮流）
+R.SERIAL_NOT_OPEN_GRACE_S = 1.0  # 生产 30 秒（串行）
 
 
 # ---------------------------------------------------------------------------
@@ -220,7 +225,11 @@ class FakeClient:
                 "kind": FailureKind.CONTEXT_INVALID}
 
 
-def run(client, plan, *, max_attempts=50, interval_ms=50):
+def run(client, plan, *, max_attempts=50, interval_ms=50, mode=None):
+    # ⚠️ `mode=None` 时**不动** `plan.retry_mode`（用它的默认值）。
+    #    下面 ⑥/⑥-2/⑦ 靠的正是「默认 = round_robin」，所以先把它钉住。
+    if mode:
+        plan.retry_mode = mode
     for it in plan.items:
         it.max_attempts = max_attempts
         it.interval_ms = interval_ms
@@ -410,11 +419,90 @@ expect("⭐ 也没有多余的查教学班请求（未开放时查了也是零�
        cli.queries == 0, f"queries={cli.queries}")
 expect("⭐ 每一次尝试都被本地闸门挡下", cli.gate_blocks >= 1,
        f"gate_blocks={cli.gate_blocks}")
+expect("⭐⭐ 未开放**不吃**盲提交额度：attempts 全程为 0"
+       "（额度管的是真打出去的写请求，零请求 = 零次盲提交）",
+       item.attempts == 0, f"attempts={item.attempts}")
+expect("⭐⭐ 生产耐心 = 60 秒（2026-10-13 用户要求「重抓等候改为 1 分钟」）",
+       _PROD_NOT_OPEN_GRACE_S == 60.0, f"实际 {_PROD_NOT_OPEN_GRACE_S}")
 expect("重抓上下文有上限（按时间收口，没有无限重抓）",
        cli.init_calls.count(True) <= 12, f"force init {cli.init_calls.count(True)} 次")
 expect("日志交代了「等满耐心仍未开放」",
        any("教务仍未开放" in getattr(e, "message", "") for e in ev),
        f"{[e.message for e in ev if '未开放' in getattr(e, 'message', '')]}")
+
+print()
+print("=" * 62)
+print("⑥-2 ⭐ 把耐心调到 60 秒**不会被 max_attempts 截短**（2026-10-13 修的真 bug）")
+print("=" * 62)
+# 把这条件放到最大：额度只给 3 次，而耐心约 6~7 轮（远大于 3 × 节拍）。
+#   旧写法（次数闸在闸门之前）：第 4 次进 `_tick_submit` 就撞上限 → 判死文案是
+#     「达尝试上限未成功」—— 把「教务还没开」说成了「次数用完了」，**原因说错了**。
+#   新写法：未开放每一轮都是**零请求**，不进额度 → 必须老老实实等满耐心，
+#     判死文案必须是「教务仍未开放」。
+_grace0, _wait0 = R.NOT_OPEN_GRACE_S, R.NOT_OPEN_RETRY_WAIT_S
+try:
+    R.NOT_OPEN_RETRY_WAIT_S = 0.15
+    R.NOT_OPEN_GRACE_S = 1.0
+    srv_c = FakeServer(closed=True)
+    cli_c = FakeClient(srv_c)
+    cli_c.init(force=True)
+    cli_c.store_at = time.monotonic() - 7200
+    plan_c = make_plan()
+    expect("⭐ Plan.retry_mode 默认就是 round_robin（本段与 ⑥ / ⑦ 靠它走轮流分支）",
+           Plan().retry_mode == "round_robin", Plan().retry_mode)
+    rn_c, ev_c = run(cli_c, plan_c, max_attempts=3, mode="round_robin")
+    it_c = plan_c.items[0]
+    msgs_c = [getattr(e, "message", "") for e in ev_c]
+    expect("⭐ 额度只有 3 次，未开放的耐心照样**跑满**（不被次数闸提前收口）",
+           it_c.state is TaskState.FAILED
+           and any("教务仍未开放" in m for m in msgs_c),
+           f"state={it_c.state} 相关日志={[m for m in msgs_c if '未开放' in m or '上限' in m]}")
+    expect("⭐⭐ 判死原因是「教务没开」，**不是**「达尝试上限未成功」（旧写法把二者说混了）",
+           not any("达尝试上限未成功" in m for m in msgs_c),
+           f"{[m for m in msgs_c if '上限' in m]}")
+    expect("⭐ 全程 attempts 一直是 0（零请求 → 零次盲提交）",
+           it_c.attempts == 0, f"attempts={it_c.attempts}")
+    expect("  重抓上下文确实发生了（耐心是真跑完的，不是空转）",
+           cli_c.init_calls.count(True) >= 3, f"{cli_c.init_calls.count(True)} 次")
+finally:
+    R.NOT_OPEN_GRACE_S, R.NOT_OPEN_RETRY_WAIT_S = _grace0, _wait0
+
+print()
+print("=" * 62)
+print("⑥-3 ⭐ 串行模式 = **旧方案原样**：耐心 30 秒、未开放照旧吃额度（2026-10-13 拍板）")
+print("=" * 62)
+# 用户原话：「串行模式保留旧方案，轮流模式用现改的这个，并且将这模式的次数闸改到 31 次」。
+# 所以这一段的**期望与 ⑥-2 正好相反** —— 同一份代码里两条分支，必须各钉一遍，
+# 否则将来谁把分支条件写反了都不会被发现。
+_grace0b, _wait0b = R.SERIAL_NOT_OPEN_GRACE_S, R.NOT_OPEN_RETRY_WAIT_S
+try:
+    R.NOT_OPEN_RETRY_WAIT_S = 0.15
+    R.SERIAL_NOT_OPEN_GRACE_S = 1.0
+    srv_s = FakeServer(closed=True)
+    cli_s = FakeClient(srv_s)
+    cli_s.init(force=True)
+    cli_s.store_at = time.monotonic() - 7200
+    plan_s = make_plan()
+    rn_s, ev_s = run(cli_s, plan_s, max_attempts=3, mode="serial")
+    it_s = plan_s.items[0]
+    msgs_s = [getattr(e, "message", "") for e in ev_s]
+    expect("⭐ 串行：次数闸在前 → 额度 3 次先被撞到，判死原因是「达尝试上限未成功」"
+           "（**这是旧方案的既定行为**，不是 bug）",
+           it_s.state is TaskState.FAILED
+           and any("达尝试上限未成功" in m for m in msgs_s),
+           f"state={it_s.state} {[m for m in msgs_s if '上限' in m or '未开放' in m]}")
+    expect("⭐ 串行：未开放的每一轮**照旧计入** attempts（= 3，与 ⑥-2 的 0 相反）",
+           it_s.attempts == 3, f"attempts={it_s.attempts}")
+    expect("⭐ 串行：照常报「第 N 次尝试」（它确实算一次尝试）",
+           any("第 3/3 次尝试" in m for m in msgs_s),
+           f"{[m for m in msgs_s if '次尝试' in m]}")
+    expect("⭐ 两档生产的耐心值都对：串行 30 秒 / 轮流 60 秒",
+           _PROD_SERIAL_NOT_OPEN_GRACE_S == 30.0 and _PROD_NOT_OPEN_GRACE_S == 60.0,
+           f"serial={_PROD_SERIAL_NOT_OPEN_GRACE_S} rr={_PROD_NOT_OPEN_GRACE_S}")
+    expect("  串行下也没往服务器发过写请求（仍然是零请求，只是额度被计入）",
+           len(srv_s.submits()) == 0, f"{srv_s.submits()}")
+finally:
+    R.SERIAL_NOT_OPEN_GRACE_S, R.NOT_OPEN_RETRY_WAIT_S = _grace0b, _wait0b
 
 print()
 print("=" * 62)
@@ -442,6 +530,9 @@ expect("⭐ 未开放期间一个请求都没发，只在**真正开放之后**�
        item.state is TaskState.WON and len(st) == 1, f"实际 {st}")
 expect("开放前的每一次尝试都被闸门挡在家里（零请求）",
        cli.gate_blocks >= 2, f"gate_blocks={cli.gate_blocks}")
+expect("⭐ 开放前那些轮**一次都没计入** attempts —— 所以抢到时恰好 = 1"
+       "（旧写法这里会是 3~4：未开放的空转把额度算进去了）",
+       item.attempts == 1, f"attempts={item.attempts}")
 expect("为重开拿到了新令牌", item.do_id.startswith("TOK"), f"实际 {item.do_id}")
 
 print()

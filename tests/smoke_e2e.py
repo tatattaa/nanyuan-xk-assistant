@@ -245,18 +245,37 @@ for name, cond in [
     ok += 1 if cond else 0
 
 # ---------------------------------------------------------------------------
-# 6b) 同课不同班不互斥跳过（2026-10-01 用户确认「蹲课允许同课不同班」）
+# 6b) 同课押多班（抢课，2026-10-13 放开）：拿到一个班 → 同课其余班**跳过**
 #
-# 抢课铁律 #6「同一门课只押一个班」下本不会出现同课两班；但蹲课打破了这条，
-# 允许同课不同班共存。它们的时段常相同，若沿用「时间重叠即互斥跳过」，
-# 抢到/蹲到第一个班就会把同课另一个班也跳过 —— 那是错的：它们是不同教学班，
-# 一个班有名额不代表另一个班也满。
+# 背景：抢课清单原先是铁律 #6「同一门课只押一个班」，2026-10-13 用户拍板放开 ——
+# 同一门课的各班名额分布不同，多押几个班 = 多几个中签机会，哪个先抢到算哪个。
+# 但教务规定「一门课只能选一个教学班」：拿到一个班之后，其余班再提交只会换回
+# ALREADY_TAKEN（不可重试），纯属白烧配额 → 必须由执行期收口
+# （`engine/runner.py::_skip_after_win` 规则 ①，**抢课与蹲课都生效**）。
+#
+# ⚠️ 这与「时间互斥跳过」是**两条不同**的规则，断言必须分清：
+#    这里两个班时段**完全相同**，时段口径上它们**不互斥**（mutex 为空），
+#    跳过它们的理由只有一个 —— 同一门课。所以要盯 `kind == "already_taken"`，
+#    出现 `kind == "conflict"` 就说明退化成时间口径了（那是错的）。
 # ---------------------------------------------------------------------------
 
 print()
-print("6b) 同课不同班：时间重叠但不互斥跳过，两个班都提交")
+print("6b) 同课押多班（抢课）：拿到一个班 → 同课其余班跳过、一次都不再提交")
 
-q2 = QuickWinClient()
+
+class RecordClient(FakeClient):
+    """一提交就成功，并把 (课程号, 令牌) 都记下来 —— 用来分辨发的是哪个班。"""
+
+    def __init__(self):
+        super().__init__()
+        self.calls = []
+
+    def submit(self, kch_id, do_id, **kw):
+        self.calls.append((kch_id, do_id))
+        return {"success": True, "flag": "1", "msg": "选课成功", "kind": None}
+
+
+q2 = RecordClient()
 sess_b = RUNTIME.attach_session(
     Credential(cookie_header="JSESSIONID=x; route=y", source="manual")
 )
@@ -264,11 +283,12 @@ sess_b.client = q2
 sess_b.inited = True
 sess_b.is_open = True
 
-r = client.post("/api/plan", json={"items": [
-    {"kch_id": "SC1", "do_id": "doA", "kcmc": "同课甲班", "max_attempts": 3, "interval_ms": 10,
-     "slots": [_slot(2, 3, 5, list(range(6, 18)), "星期二第3-5节{6-17周}")]},
-    {"kch_id": "SC1", "do_id": "doB", "kcmc": "同课乙班", "max_attempts": 3, "interval_ms": 10,
-     "slots": [_slot(2, 3, 5, list(range(6, 18)), "星期二第3-5节{6-17周}")]},
+_SAME_SLOT = [_slot(2, 3, 5, list(range(6, 18)), "星期二第3-5节{6-17周}")]
+r = client.post("/api/plan", json={"retry_mode": "serial", "items": [
+    {"kch_id": "SC1", "do_id": "doSC1a", "jxb_id": "jSC1a", "kcmc": "同课甲班",
+     "priority": 0, "max_attempts": 3, "interval_ms": 10, "slots": _SAME_SLOT},
+    {"kch_id": "SC1", "do_id": "doSC1b", "jxb_id": "jSC1b", "kcmc": "同课乙班",
+     "priority": 1, "max_attempts": 3, "interval_ms": 10, "slots": _SAME_SLOT},
 ]})
 print("   /api/plan →", r.status_code, "mutex =", r.json().get("mutex"))
 client.post("/api/start")
@@ -285,18 +305,106 @@ while time.time() < deadline:
         break
     time.sleep(0.1)
 
-st_b = {i["kch_id"]: i for i in client.get("/api/state").json()["items"]}
-print("   提交过的课:", q2.calls, "| 状态:", {k: v["state"] for k, v in st_b.items()})
+_items_b = client.get("/api/state").json()["items"]
+st_b = {i.get("jxb_id"): i for i in _items_b}
+print("   提交过的:", q2.calls, "| 状态:",
+      {k: v["state"] for k, v in st_b.items()})
 
-# 注意：同课两班 key 都是 SC1，state 汇总按 kch_id 去重后只剩一条；用提交次数判
 for name, cond in [
-    ("同课不同班 → /api/plan 不报互斥（mutex 空）", r.json().get("mutex") == []),
-    ("⭐ 两个班都提交了（不被互斥跳过）", sorted(q2.calls) == ["SC1", "SC1"]),
-    ("⭐ 没有因时间重叠发互斥 skip", not any(e["type"] == "give_up" and e.get("kind") == "conflict" for e in seen_b)),
+    ("同课押多班 → /api/plan 不报互斥（时段口径上它们不算互斥）",
+     r.json().get("mutex") == []),
+    ("⭐ 只提交了一个班（拿到就不再发同课第二个班）",
+     q2.calls == [("SC1", "doSC1a")]),
+    ("⭐ 另一个班被跳过、且 0 次尝试",
+     st_b.get("jSC1a", {}).get("state") == "won"
+     and st_b.get("jSC1b", {}).get("state") == "skipped"
+     and st_b.get("jSC1b", {}).get("attempts") == 0),
+    ("⭐ 跳过原因说的是「同一门课已拿到另一个班」，kind = already_taken",
+     any(e["type"] == "give_up" and e.get("kind") == "already_taken"
+         and "同一门课" in (e.get("message") or "") for e in seen_b)),
+    ("⭐ 没有被当成「时间冲突」跳过（两条规则不能混）",
+     not any(e["type"] == "give_up" and e.get("kind") == "conflict" for e in seen_b)),
 ]:
     print(("   ✓ " if cond else "   ✗ ") + name)
     checks.append((name, cond))
     ok += 1 if cond else 0
+
+# ---------------------------------------------------------------------------
+# 6c) 蹲课的两条跳过规则（2026-10-13 用户拍板，恰好与抢课**不完全一样**）：
+#     · 同课其余班 → **跳**（教务一门课只能选一个教学班，继续发是白烧配额）
+#     · 时间真的撞的不同课 → **不跳**（蹲课是小时级守候，不替用户放弃任何一门）
+#     与 6b 对照着看：同一个 `_skip_after_win`，只因 `max_attempts <= 0`（蹲课信号）
+#     就少了一条规则 —— 所以必须两条都钉住，免得将来有人把它「统一」成一种行为。
+# ---------------------------------------------------------------------------
+
+print()
+print("6c) 蹲课：同课其余班跳过；时间冲突的不同课**照常提交**")
+
+q3 = RecordClient()
+sess_c = RUNTIME.attach_session(
+    Credential(cookie_header="JSESSIONID=x; route=y", source="manual")
+)
+sess_c.client = q3
+sess_c.inited = True
+sess_c.is_open = True
+
+client.post("/api/wait/stop")
+time.sleep(0.2)
+
+
+def _witem(kch, jxb, kcmc, pri):
+    return {"kch_id": kch, "do_id": "do" + jxb, "jxb_id": jxb, "kcmc": kcmc,
+            "priority": pri, "interval_ms": 20, "slots": _SAME_SLOT}
+
+
+r_w = client.post("/api/wait/plan", json={
+    "interval_ms": 20, "start_at": "", "deadline_at": "+90",
+    "items": [
+        _witem("WT1", "jWT1a", "蹲课甲班", 0),
+        _witem("WT1", "jWT1b", "蹲课乙班（同课另一班）", 1),
+        # 不同课程，但与甲班**时段完全撞** → 蹲课不该因此跳过它
+        _witem("WT2", "jWT2", "蹲课丙课（与甲班时段真的撞）", 2),
+    ],
+})
+print("   /api/wait/plan →", r_w.status_code, r_w.json().get("ok"))
+r_ws = client.post("/api/wait/start")
+print("   /api/wait/start →", r_ws.status_code, r_ws.json())
+
+seen_c = []
+last_c = 0
+deadline = time.time() + 15
+while time.time() < deadline:
+    d = client.get(f"/api/events?since={last_c}").json()
+    for ev in d["events"]:
+        last_c = max(last_c, ev["seq"])
+        seen_c.append(ev)
+    st_c_now = client.get("/api/state").json()
+    if not st_c_now.get("wait_running") and seen_c:
+        break
+    time.sleep(0.1)
+
+wait_items = {i.get("jxb_id"): i for i in client.get("/api/state").json().get("wait_items", [])}
+print("   提交过的:", q3.calls, "| 蹲课项状态:",
+      {k: v["state"] for k, v in wait_items.items()})
+
+for name, cond in [
+    ("蹲课启动成功", r_ws.status_code == 200),
+    ("⭐ 同课其余班被跳过、一次都没提交（jWT1b 不在提交记录里）",
+     ("WT1", "dojWT1b") not in q3.calls
+     and wait_items.get("jWT1b", {}).get("state") == "skipped"),
+    ("⭐ 时间真的撞的**不同课**照常提交（蹲课不跳时间冲突）",
+     ("WT2", "dojWT2") in q3.calls
+     and wait_items.get("jWT2", {}).get("state") == "won"),
+    ("⭐ 蹲课没有发任何 kind=conflict 的跳过",
+     not any(e["type"] == "give_up" and e.get("kind") == "conflict" for e in seen_c)),
+]:
+    print(("   ✓ " if cond else "   ✗ ") + name)
+    checks.append((name, cond))
+    ok += 1 if cond else 0
+
+client.post("/api/wait/stop")
+time.sleep(0.2)
+
 
 # ---------------------------------------------------------------------------
 # 7) 铁律 #5：令牌过期要重查刷新 —— 且必须刷新回「原来那个教学班」

@@ -57,7 +57,15 @@ from core import (
 )
 from core.errors import KIND_LABEL, FailureKind, XKError
 from engine.events import Event, EventType, TaskState
-from engine.plan import MAX_ATTEMPTS, Plan, PlanItem, normalize_retry_mode, parse_when, RETRY_ROUND_ROBIN
+from engine.plan import (
+    MAX_ATTEMPTS,
+    RETRY_ROUND_ROBIN,
+    Plan,
+    PlanItem,
+    max_attempts_for_mode,
+    normalize_retry_mode,
+    parse_when,
+)
 from ui.state import (
     RUNTIME,
     PlanConflict,
@@ -121,8 +129,11 @@ class PlanItemBody(BaseModel):
     cxbj: str = "0"
     fxbj: str = "0"
     priority: int = 0
-    # ⭐ 默认取 `engine/plan.py::MAX_ATTEMPTS`（= 20）—— 别在这里写字面量，
-    #    否则又变成「改一处漏一处」。前端的镜像常量在 `ui/static/app.js`。
+    # ⭐ 这里只是**兜底默认**（前端没传 `max_attempts` 时才用），取
+    #    `engine/plan.py::MAX_ATTEMPTS`（串行那档 = 20）—— 别在这里写字面量。
+    # ⚠️ **真正的上限定在 `engine/plan.py::max_attempts_for_mode()`**：入库时按
+    #    `retry_mode` 夹一道（串行 20 / 轮流 31），不依赖前端是否给对。
+    #    前端的镜像在 `ui/static/app.js::MAX_ATTEMPTS` / `MAX_ATTEMPTS_RR`。
     max_attempts: int = MAX_ATTEMPTS
     interval_ms: int = 800
     # 单项时间预算（秒），0 = 不限。与 max_attempts 是两把不同的闸：
@@ -1162,7 +1173,16 @@ def create_app() -> FastAPI:
             warmup_s=body.warmup_s,
             fire_lead_s=body.fire_lead_s,
         )
+        # ⭐ 次数闸的上限**按派发方式**取（串行 20 / 轮流 31，2026-10-13 用户拍板）。
+        # 这里是**防呆**、不是主路径：正常情况前端 `maxAttemptsForMode()` 已经给对了值。
+        # ⚠️ 为什么要夹一道：次数上限决定「界面显示 20 还是 31」。
+        #    若某个陈旧前端（静态文件按需读盘、可缓存）给串行发来 31，
+        #    那就会变成「界面显示 X 实际跑 Y」——本项目最忌讳的撒谎。
+        #    夹在**入库那一刻**（而不是跑起来才夹），`/api/state` 回给前端的就是执行值。
+        # ⚠️ 只夹**正**数：`max_attempts <= 0` 是「蹲课按时间不按次数」的既有信号，别动它。
+        _cap = max_attempts_for_mode(plan.retry_mode)
         for it in body.items:
+            _ma = it.max_attempts
             plan.add(
                 PlanItem(
                     kch_id=it.kch_id,
@@ -1176,7 +1196,7 @@ def create_app() -> FastAPI:
                     cxbj=it.cxbj,
                     fxbj=it.fxbj,
                     priority=it.priority,
-                    max_attempts=it.max_attempts,
+                    max_attempts=(min(_ma, _cap) if _ma > 0 else _ma),
                     interval_ms=it.interval_ms,
                     budget_s=it.budget_s,
                     precheck=it.precheck,
@@ -1216,6 +1236,27 @@ def create_app() -> FastAPI:
             # 互斥项下标对：界面用来标注抢课优先顺序的取舍
             "mutex": plan.conflict_pairs(),
         }
+
+    @app.post("/api/plan/clear")
+    def clear_plan():
+        """**显式**清空抢课清单 —— 连磁盘上那份 `plan.json` 一起撤掉（撤前留 `.bak`）。
+
+        ⭐ 为什么必须有一个**独立**接口（2026-10-12 立，用户真实丢了 3 项清单之后加的）：
+
+        在此之前，「清空」是前端给 `POST /api/plan` 传一个空 `items` 实现的，
+        而后端的语义是「空清单 = 把落盘那份删掉」。于是
+        「内存里的清单是空的」和「用户要清空磁盘那份」被混成了一件事 ——
+        偏偏启动后内存清单**本来就是空的**（用户要求不自动恢复清单，磁盘那份是素材），
+        结果任何一次空清单同步（撤掉最后一门课、界面空着点一下）都会
+        把用户攒的清单**悄无声息地删掉**（不备份、不记日志，连查都查不出来）。
+
+        现在语义分开：
+          · `POST /api/plan` 传空清单 → 只让内存变空，**磁盘一个字节都不动**
+          · 本接口（= 用户点「清空」+ 二次确认）→ 才真的撤磁盘那份
+
+        与蹲课侧 `POST /api/wait/clear` 同构；两个清单的「清空」都是一等公民动作。
+        """
+        return {"ok": True, "plan_rev": RUNTIME.clear_plan(), "count": 0}
 
     @app.post("/api/plan/load")
     def load_plan_snapshot():

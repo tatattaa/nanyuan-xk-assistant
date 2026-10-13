@@ -36,12 +36,19 @@
     #7 预检在前：开火前先查冲突，冲突则 SKIPPED
     #10 每次失败都推 GIVE_UP/RETRY_WAIT 事件，带上语义 kind 与文案
 
-互斥跳过（省配额的关键）
+抢到一项后跳过哪些项（`_skip_after_win`，省配额的关键）
 --------------------------------------------------------------------------
-清单顺序 = 抢课优先顺序。某一项 WON 之后，清单里与它**真的撞时间**的其他待选课
-（星期 + 节次 + **周次**三者都重叠）立刻标记 SKIPPED（`_skip_mutex`），一项请求都不再发。
-这些课不可能同时上成，继续提交只会白烧配额、还可能招来「选课频率过高」的限流。
-只节次占位重叠、周次错开的（`is_soft_conflict`）**不算**，照常提交。
+清单顺序 = 抢课优先顺序。某一项 WON 之后，清单里这些项立刻标记 SKIPPED、一项请求都不再发：
+
+① **同一门课的其他班** —— 教务规定一门课只能选一个教学班，拿到一个班之后
+   其余班再发只会换回「只能选一个教学班」。**抢课与蹲课都跳**。
+   （清单允许同课押多班 = 多几个中签机会；「抢到一个就收手」由执行期收口。）
+
+② **与它真的撞时间的其他课**（星期 + 节次 + **周次**三者都重叠）——
+   这些课不可能同时上成，继续提交只会白烧配额、还可能招来「选课频率过高」的限流。
+   只节次占位重叠、周次错开的（`is_soft_conflict`）**不算**，照常提交。
+   ⚠️ **只有抢课跳**（2026-10-13 用户指定）：蹲课是小时级守候，
+   不替用户放弃任何一门 —— 即便已经蹲到一门同时段的课。
 
 本模块不认识界面，只通过 on_event 回调往外推 Event。
 """
@@ -51,6 +58,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
@@ -58,7 +66,13 @@ from enum import Enum
 from core.client import ZfClient
 from core.errors import KIND_LABEL, FailureKind, XKError
 from engine.events import Event, EventType, TaskState
-from engine.plan import Plan, PlanItem, normalize_retry_mode
+from engine.plan import (
+    RETRY_ROUND_ROBIN,
+    RETRY_SERIAL,
+    Plan,
+    PlanItem,
+    normalize_retry_mode,
+)
 
 logger = logging.getLogger("xk.runner")
 
@@ -202,18 +216,45 @@ CONTEXT_MAX_AGE_S = 45.0
 # 首发命中率归零。整轮只有一条线程在发写请求（铁律 #6）。
 # ---------------------------------------------------------------------------
 
-#: 提交被**本地闸门**挡下（NOT_OPEN）后，最多这样等多久（秒）。
+#: ⭐ **轮流发送**模式下的未开放耐心（秒）。
 #:
 #: 为什么不能一次就判死：`submit()` 的 NOT_OPEN 是本地闸门给的（一个请求都没发），
 #: 只说明「我们手里的上下文还**认为**没开放」，而教务很可能就在这一刻刚开放。
 #: 判死等于把「卡在开放瞬间」这种情况整项丢掉 —— 而那恰恰是最常见的一种失手：
-#: 用户提前十几秒点了「开始抢课」，教务到点才开。
+#: 用户提前一段时间点了「开始抢课」，教务到点才开。
 #:
 #: ⚠️ 为什么按**时间**而不是按次数：这里的判据本质是「还要等多久教务才开放」，
 #: 而节奏由 `NOT_OPEN_RETRY_WAIT_S` 决定 —— 用次数当上限，实际时长会跟着等待
-#: 节拍一起漂。30 秒 = 「提前半分钟点开始」也能等到开放，又不会无限期占着
-#: 清单里后面的项（整轮的硬闸门仍是 `item.max_attempts`，每轮循环都消耗一次）。
-NOT_OPEN_GRACE_S = 30.0
+#: 节拍一起漂。
+#:
+#: ⭐ **2026-10-13 用户拍板：按派发方式分开取**（原话：「串行模式保留旧方案，
+#:   轮流模式用现改的这个」）：
+#:
+#:   | 模式 | 耐心 | 为什么 |
+#:   |---|---|---|
+#:   | `serial`      | **30 秒**（`SERIAL_NOT_OPEN_GRACE_S`） | 一项一项来，未开放时**按项各等**，3 项清单别拖到 3 分钟 |
+#:   | `round_robin` | **60 秒**（本常量）                  | 各项目标同一时刻到点，整轮也就 ≈60 秒；且轮流的耐心**不吃额度**，可以给足 |
+#:
+#: 🔴 改这个数时**必须同时**确认「未开放是否吃 `item.max_attempts`」那条不变式
+#:   （见 `_tick_submit` 顶部的按模式分支）—— 两者是**配套**的，单改一边会静默截短：
+#:   · 串行（吃额度）：20 次 × 2 秒 = 40 秒 > 30 秒 → 耐心先到期，判死原因正确（旧方案）。
+#:   · 轮流（不吃额度）：耐心是**唯一**收口判据，所以 60 秒就是 60 秒。
+NOT_OPEN_GRACE_S = 60.0
+
+#: ⭐ **串行**模式下的未开放耐心（秒）—— 旧方案原值，不动。
+#: 它是「次数闸在前」那套的配套值：见 `NOT_OPEN_GRACE_S` 的说明与 `_tick_submit`。
+SERIAL_NOT_OPEN_GRACE_S = 30.0
+
+
+def not_open_grace_for_mode(mode: object) -> float:
+    """这个派发方式下的「未开放」耐心（秒）。
+
+    ⚠️ 写成函数（而不是在调用点写 if）是为了**只有一处口径**：
+       现在 `_tick_submit` 与 `_tick_resolve` 的日志都从它取。
+    """
+    return (NOT_OPEN_GRACE_S
+            if normalize_retry_mode(mode) == RETRY_ROUND_ROBIN
+            else SERIAL_NOT_OPEN_GRACE_S)
 
 #: 上面那条重试之间的等待（秒）。教务开放是「秒级」事件，不是毫秒级，等 2 秒足够。
 NOT_OPEN_RETRY_WAIT_S = 2.0
@@ -316,6 +357,14 @@ class GrabbingRunner:
         # _Tick，第一个班推进到终态后第二个班被误判 finished、从此不再提交。
         # `id(item)` 在单次 runner 生命周期内稳定且唯一，规避同课多班撞键。
         self._ticks: dict[int, _Tick] = {}
+        # ⭐ 同一门课押了多个班时（2026-10-13 起**抢课清单也允许**了，此前只有蹲课），
+        #    日志/事件前缀必须能分辨「是哪个班」：`PlanItem.key` 只有课程号，
+        #    三个班的三条 GIVE_UP 会长得一模一样 —— 等于「日志解释不了为什么没抢到
+        #    这门课的这个班」（铁律 #10）。只有**真的**同课多班时才补后缀，
+        #    单班清单的前缀保持干净。
+        self._dup_kch = {
+            c for c, n in Counter(it.kch_id for it in plan.items if it.kch_id).items() if n > 1
+        }
         # 本轮开始时刻（单调钟）。`global_deadline_s` 现在**在 tick 内部**也检查，
         # 就是为了「一发卡住拖穿总时限」这件事不再可能。
         self._t0: float = 0.0
@@ -341,11 +390,24 @@ class GrabbingRunner:
         elif ev.type is EventType.SUCCESS:
             logger.info("[%s] %s", ev.item_key, ev.message)
 
+    def _key_of(self, item: PlanItem) -> str:
+        """事件/日志里这一项的标识。
+
+        `PlanItem.key` 只有课程号。同课押多班时（2026-10-13 起允许）
+        同一门课会有多项共用这个前缀，日志就分不清是哪個班 ——
+        所以**只有这门课真的押了多个班**时，才补一小段 `jxb_id`（8 位）区分。
+        两个 id 都缺失（手填清单）只能退回课程号，那也比不给前缀强。
+        """
+        k = item.key
+        if item.jxb_id and item.kch_id in self._dup_kch:
+            return f"{k}/{item.jxb_id[:8]}"
+        return k
+
     def _log(self, ev_type: EventType, item: PlanItem | None, msg: str, **kw) -> None:
         self._emit(
             Event(
                 type=ev_type,
-                item_key=item.key if item else "",
+                item_key=self._key_of(item) if item else "",
                 message=msg,
                 **kw,
             )
@@ -1098,6 +1160,24 @@ class GrabbingRunner:
         tk.phase = _Phase.SUBMIT
         return _NEXT
 
+    def _emit_attempt(self, item: PlanItem) -> None:
+        """报一条「第 N 次尝试」——**只在真的会发出去时**才调。
+
+        ⚠️ 单独抽出来是因为两种派发模式对「什么时候算一次尝试」判断不同
+        （见 `_tick_submit` 里那段按模式分支），但**报的内容必须一模一样**，
+        所以文案只有这一处。
+        """
+        self._emit(
+            Event(
+                type=EventType.ATTEMPT,
+                item_key=self._key_of(item),
+                message=(f"第 {item.attempts} 次尝试"
+                         if item.max_attempts <= 0
+                         else f"第 {item.attempts}/{item.max_attempts} 次尝试"),
+                attempt=item.attempts,
+            )
+        )
+
     def _tick_submit(self, item: PlanItem, tk: _Tick) -> int:
         """相位 3：提交（写请求）。一次 tick 只发这一发。
 
@@ -1116,24 +1196,46 @@ class GrabbingRunner:
         轮流派发靠的是「tick 之间让出控制权」，不是「多个请求并行」，因此不会出现
         「响应回来了不知道是哪门课的」这种错配。
         """
-        # max_attempts <= 0 表示「不限次数」（蹲课按时间不按次数），跳过次数闸。
-        if item.max_attempts > 0 and item.attempts >= item.max_attempts:
-            self._give_up(item, tk, "达尝试上限未成功")
-            return _FINISH
+        # 🔴 **闸门顺序按派发方式分开**（2026-10-13 用户拍板）。
+        #
+        #   serial（串行）—— **旧方案原样保留**：次数闸在前，未开放的每一轮也照样
+        #     吃一次额度。它是「按项各等」的场景，靠 20 次额度收口更踏实
+        #     （20 × 2 s = 40 s > 30 s 耐心，所以耐心先到期，判死原因不会说反）。
+        #
+        #   round_robin（轮流）—— **闸门在前**：「教务未开放」时 `submit()` 是被
+        #     **本地闸门**挡下的，一个请求都没发；没发出去的请求不该消耗
+        #     `max_attempts`（那道闸管的是**真打出去的写请求**）。于是 60 秒耐心
+        #     是唯一的收口判据，不会被 `max_attempts` 静默截短。
+        #     ⚠️ 不这么写就会重演那个坑：20 次 × 2 秒 = 40 秒判死，而且报的是
+        #     「达尝试上限未成功」—— 把「教务还没开」说成了「次数用完了」。
+        #
+        #   两种判据都**完全同源**于 `client.is_open`（真实客户端里就是个 dict 取值）。
+        serial_mode = normalize_retry_mode(self.plan.retry_mode) == RETRY_SERIAL
+        gate_open = self.client.is_open
 
-        item.attempts += 1
+        # max_attempts <= 0 表示「不限次数」（蹲课按时间不按次数），跳过次数闸。
+        if serial_mode:
+            # 旧方案：次数闸只看额度，不看闸门
+            if item.max_attempts > 0 and item.attempts >= item.max_attempts:
+                self._give_up(item, tk, "达尝试上限未成功")
+                return _FINISH
+            item.attempts += 1
+            self._emit_attempt(item)
+        else:
+            if item.max_attempts > 0 and gate_open and item.attempts >= item.max_attempts:
+                self._give_up(item, tk, "达尝试上限未成功")
+                return _FINISH
+            if gate_open:
+                # 只有**真会发出去**的提交才计一次、才报「第 N 次尝试」——
+                # 否则未开放期间每 2 秒会重复刷一条「第 1/31 次尝试」，看着像卡了。
+                item.attempts += 1
+                self._emit_attempt(item)
+
         t_attempt = time.monotonic()
-        self._emit(
-            Event(
-                type=EventType.ATTEMPT,
-                item_key=item.key,
-                message=(f"第 {item.attempts} 次尝试"
-                         if item.max_attempts <= 0
-                         else f"第 {item.attempts}/{item.max_attempts} 次尝试"),
-                attempt=item.attempts,
-            )
-        )
         try:
+            # ⚠️ 闸门关着也照常调用、不在这里短路：让「未开放」这件事**仍然只出自
+            #    `submit()` 这一个入口**（本地闸门全项目只有那一处实现），
+            #    调用方计数与日志口径都不变。
             res = self.client.submit(item.kch_id, item.do_id, kcmc=item.kcmc)
         except XKError as e:
             res = {"success": False, "flag": "", "msg": str(e), "kind": e.kind}
@@ -1188,17 +1290,24 @@ class GrabbingRunner:
         #
         # ⭐ 这就是「未开放」唯一的正解：**重新读一遍上下文**，而不是硬打一发赌它受理。
         #
-        # 耐心按**时间**算（`NOT_OPEN_GRACE_S`）。⚠️ 关键：判死之前**必须先刷一次**。
+        # 耐心按**时间**算，**值按派发模式取**（`not_open_grace_for_mode`）：
+        #   串行 30 秒（旧方案，与「次数闸在前」配套）/ 轮流 60 秒。
+        # ⭐ 轮流模式下它是「未开放」**唯一**的收口判据 —— `max_attempts` 不参与
+        #    （未开放期间零请求，不吃额度，见 `_tick_submit` 顶部的按模式分支）。
+        #    串行模式下次数闸仍在前，但因为 20 × 2 s = 40 s > 30 s，耐心照样先到期。
+        # ⚠️ 关键：判死之前**必须先刷一次**。
         # 旧写法是「先看次数够不够，够了就判死，不够才去刷」—— 于是最后一次重抓
         # 之后到判死之间那段等待（`NOT_OPEN_RETRY_WAIT_S`）里教务开了也没人知道：
         # 实测「提前 8.3 秒点、教务第 9 秒开」会被整项丢掉。
         if kind is FailureKind.NOT_OPEN:
-            if tk.waited_closed >= NOT_OPEN_GRACE_S:
+            grace = not_open_grace_for_mode(self.plan.retry_mode)
+            if tk.waited_closed >= grace:
                 item.state = TaskState.FAILED
                 self._log(
                     EventType.GIVE_UP,
                     item,
-                    f"等了 {tk.waited_closed:.0f} 秒教务仍未开放"
+                    f"等了 {tk.waited_closed:.0f} 秒（耐心上限 "
+                    f"{grace:.0f} 秒）教务仍未开放"
                     f"（重抓上下文 {tk.ctx_refreshes} 次），判定本项失败：{item.last_msg}",
                     kind=kind,
                 )
@@ -1209,7 +1318,7 @@ class GrabbingRunner:
                 item,
                 f"提交被本地闸门挡下（教务未开放），重抓上下文后重试"
                 f"（第 {tk.ctx_refreshes} 次，还剩 "
-                f"{max(NOT_OPEN_GRACE_S - tk.waited_closed, 0):.0f} 秒耐心）",
+                f"{max(grace - tk.waited_closed, 0):.0f} 秒耐心）",
             )
             was_open = self.client.is_open
             # ⚠️ 手里这个上下文必须由**本线程自己**刷：闸门看的是
@@ -1251,7 +1360,7 @@ class GrabbingRunner:
             self._emit(
                 Event(
                     type=EventType.RETRY_WAIT,
-                    item_key=item.key,
+                    item_key=self._key_of(item),
                     message=(item.last_msg or "教学班已满") + "，继续蹲退课名额",
                     attempt=item.attempts,
                     kind=kind,
@@ -1302,7 +1411,7 @@ class GrabbingRunner:
         self._emit(
             Event(
                 type=EventType.RETRY_WAIT,
-                item_key=item.key,
+                item_key=self._key_of(item),
                 message=item.last_msg or "未成功，准备重试",
                 attempt=item.attempts,
                 kind=kind,
@@ -1348,7 +1457,7 @@ class GrabbingRunner:
         self._emit(
             Event(
                 type=EventType.SUCCESS,
-                item_key=item.key,
+                item_key=self._key_of(item),
                 message=(
                     f"选课成功（{note}）：{item.label}"
                     if note
@@ -1358,7 +1467,7 @@ class GrabbingRunner:
                 elapsed_ms=cost_ms,
             )
         )
-        self._skip_mutex(item)
+        self._skip_after_win(item)
         return _FINISH
 
     def _give_up(self, item: PlanItem, tk: _Tick, reason: str, *, kind=None) -> None:
@@ -1393,36 +1502,104 @@ class GrabbingRunner:
 
     # -- 辅助 ---------------------------------------------------------------
 
-    def _skip_mutex(self, winner: PlanItem) -> None:
-        """抢到一项后，把清单里与它**真的撞时间**的其他待选课全部跳过。
+    @staticmethod
+    def _is_wait_item(item: PlanItem) -> bool:
+        """这一项是不是**蹲课**项（按时间不按次数）。
 
-        口径 = `core.schedule.is_time_conflict`：星期 + 节次有交集 + **周次有交集**。
-        周次必须一起看 —— `周二 3-5节{1-5周}` 与 `周二 3-5节{6-17周}` 永远不撞，
-        抢到前者后把后者也跳过，等于白白放弃一门本来能上的课。
+        判据 `max_attempts <= 0` 是全项目统一的既有信号，别另造一个：
+          · `_dispatch` 用它打开蹲课的全局节流；
+          · `_tick_submit` 用它跳过次数闸；
+          · `_retry_delay` 用它让满员可重试（蹲的正是退课名额）。
+        蹲课清单由 `POST /api/wait/plan` 强制把 `max_attempts` 设成 -1
+        （`ui/app.py`），抢课清单则是 `MAX_ATTEMPTS`（默认 20）。
+        """
+        try:
+            return int(item.max_attempts) <= 0
+        except (TypeError, ValueError):
+            return False
 
-        真正互斥的两门课不可能同时上成，继续提交纯属白烧配额 —— 既可能触发
-        「选课频率过高」的限流，也会挤占后续真正有机会的目标的提交窗口。
+    def _skip_after_win(self, winner: PlanItem) -> None:
+        """抢到/蹲到一项后，把清单里**不该再发的**其他待选项跳过。
+
+        ⭐ 两条规则（2026-10-13 用户拍板；此前只有规则 ②，规则 ① 是随
+        「抢课清单也允许同课押多班」一起补上的）：
+
+        ① **同课其余班 —— 抢课与蹲课都跳。**
+           教务规定一门课只能选一个教学班。抢到（蹲到）一个班之后，同一门课
+           的其他班再提交只会换回「只能选一个教学班」（`ALREADY_TAKEN`），
+           纯属白烧配额。清单现在允许同课多班（各班名额分布不同，多押几个班
+           = 多几个中签机会），所以这条必须由这里收口 —— 界面那边只管「能不能加」，
+           「抢到一个就收手」只有执行期知道。
+           判据用 `kch_id`（课程号），不是 `do_id`/`jxb_id`：教学班换了，
+           课程还是同一门课，教务的这条限制是按**课程**算的。
+
+        ② **时间真的互斥 —— 只有抢课跳。**
+           口径 = `core.schedule.is_time_conflict`：星期 + 节次有交集 + **周次有交集**。
+           周次必须一起看 —— `周二 3-5节{1-5周}` 与 `周二 3-5节{6-17周}` 永远不撞，
+           抢到前者后把后者也跳过，等于白白放弃一门本来能上的课。
+           真正互斥的两门课不可能同时上成，继续提交纯属白烧配额 —— 既可能触发
+           「选课频率过高」的限流，也会挤占后续真正有机会的目标的提交窗口。
+           ⚠️ **蹲课不跳**（2026-10-13 用户指定）：蹲课是小时级守候，
+           不应该由程序替用户放弃任何一门 —— 即便已经蹲到一门同时段的课。
+           （抢课是赌开抢那几秒，跳过互斥项是省配额；蹲课本来就在慢慢等，
+           少发几发换不来任何东西，反而可能在用户改主意时已经错过窗口。）
 
         与界面标注同口径（`Plan.conflict_pairs`）。
 
-        只跳过 PENDING 的项 —— 已经在跑的当前项、以及已 WON 的项都不动。
+        ⚠️ 判据必须是「**还没到终态**」（`pending` 或 `running`），**不能只看 `pending`**
+        （2026-10-13 踩到的真坑）：轮流发送与蹲课的派发器会**先把每一项各推一个相位**
+        （`_tick_precheck` 预检完 `return _NEXT`，把控制权交回去），于是
+        「第一项抢到的那一刻，其余项早已是 `running`」—— 只看 `pending` 会一个都挑不出来，
+        跳过规则**静默失效**（旧 `_skip_mutex` 就有这个隐患，只是抢课串行模式下被掩盖了）。
+        已 WON / FAILED / SKIPPED / ABORTED 的项不动，当前 winner 自己也不动。
         """
-        losers = [
-            o for o in self.plan.conflicts_with(winner)
-            if o.state is TaskState.PENDING
-        ]
+        live = {
+            id(o): o
+            for o in self.plan.items
+            if o is not winner
+            and o.state in (TaskState.PENDING, TaskState.RUNNING)
+        }
+        losers: list[tuple[PlanItem, str]] = []
+        picked: set[int] = set()
+
+        # ① 同课其余班（抢课 / 蹲课都跳）
+        for oid, o in live.items():
+            if not o.kch_id or o.kch_id != winner.kch_id:
+                continue
+            losers.append((
+                o,
+                f"同一门课已经拿到另一个班（{winner.label}）—— 教务规定一门课"
+                f"只能选一个教学班，本项不再提交",
+            ))
+            picked.add(oid)
+
+        # ② 与 winner 时间真的互斥的其他课（只有抢课跳）
+        if not self._is_wait_item(winner):
+            for o in self.plan.conflicts_with(winner):
+                if id(o) in live and id(o) not in picked:
+                    losers.append((
+                        o,
+                        f"与「{winner.kcmc or winner.kch_id}」时间真的撞了，不再提交",
+                    ))
+
         if not losers:
             return
-        reason = f"与「{winner.kcmc or winner.kch_id}」时间真的撞了，不再提交"
-        for o in losers:
+        for o, reason in losers:
             o.state = TaskState.SKIPPED
             o.last_msg = reason
-            self._log(EventType.GIVE_UP, o, reason, kind=FailureKind.CONFLICT)
+            # kind 分开给：同课那条是「一门课只能选一个教学班」（ALREADY_TAKEN），
+            # 时间那条才是「时间冲突」（CONFLICT）。合并成一个会让界面的提示词撒谎。
+            kind = (
+                FailureKind.ALREADY_TAKEN
+                if o.kch_id == winner.kch_id
+                else FailureKind.CONFLICT
+            )
+            self._log(EventType.GIVE_UP, o, reason, kind=kind)
         self._log(
             EventType.LOG,
             None,
-            f"互斥跳过 {len(losers)} 项（与「{winner.label}」时间冲突）："
-            + "、".join(o.kcmc or o.kch_id for o in losers),
+            f"拿到「{winner.label}」后跳过 {len(losers)} 项："
+            + "、".join(o.kcmc or o.kch_id for o, _ in losers),
         )
 
     def _tab_for(self, item: "PlanItem"):
@@ -1476,6 +1653,11 @@ class GrabbingRunner:
 
     def _ensure_do_id(self, item: PlanItem) -> bool:
         """确保 item 手里有可用的 `do_jxb_id`。返回 True = 可以继续往下走（去提交）。
+
+        ⚠️ **本方法自 2026-10-01 起已不再被调用**（相位机 `_tick_resolve` 取代了它）。
+        保留只作设计参考 —— 下面那张表里的**语义**（未开放 → 带着空令牌进提交相位等开放）
+        仍是现行设计，但改耐心 / 改闸门时**只需要改 `_tick_resolve` + `_tick_submit`**，
+        别把这里的副本当成第二处真相（它连日志措辞都不一致：「重试循环」vs「提交循环」）。
 
         三种结局：
 

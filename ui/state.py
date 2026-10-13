@@ -574,19 +574,61 @@ def clear_classes_snapshot() -> bool:
             return False
 
 
-def _save_plan_to(path: Path | None, plan: Plan | None, *, semester: str = "") -> bool:
-    """把清单写进指定文件（原子覆盖）。`plan is None` 或空则删文件。
+def _discard_plan_file(path: Path | None, reason: str) -> int:
+    """把磁盘上的清单文件**撤掉**：先原样挪成 `<名字>.bak`，再记一条日志。
+
+    返回被撤掉的那份原本有几项（0 = 本来就没有，什么都没做）。
+    「撤掉」= `os.replace()` 挪到 `.bak`（原子），所以严格来说文件没被销毁，
+    只是让出了正本名字 —— 用户后悔了把 `.bak` 改回 `plan.json` 就能救回来。
+
+    ⭐ 为什么非要有这一步（2026-10-12 真实事故之后加的）：
+      原来全项目在这里只有一句 `path.unlink()` —— **不备份、不记日志**。
+      用户磁盘上那 3 项清单被一次「空清单同步」悄悄删掉之后，
+      既查不出是什么时候、因为什么删的，也救不回来（`unlink()` 不走回收站，
+      回收站里翻不到）。现在所有「把磁盘那份清掉」的地方都从这一个口子过：
+        · 用户点「清空」→ 显式清空
+        · 跨学期对账作废（`reconcile_plan_semester`）
+      而「内存里清单是空的」这种**非显式**情形**根本不会删盘**（见 `_persist_plan`）。
+    """
+    if path is None or not path.exists():
+        return 0
+    n = 0
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            n = len(raw.get("items") or [])
+    except Exception:  # noqa: BLE001
+        n = 0  # 文件坏了也照样要能撤掉，不能卡在这一步
+    bak = path.with_name(path.name + ".bak")
+    try:
+        os.replace(path, bak)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("清单落盘文件删除失败（原因：%s）：%s", reason, e)
+        return n
+    logger.warning(
+        "清单落盘文件已撤下（原有 %d 项；原因：%s）→ 备份留在 %s",
+        n, reason or "未说明", bak,
+    )
+    return n
+
+
+def _save_plan_to(
+    path: Path | None, plan: Plan | None, *, semester: str = "", reason: str = ""
+) -> bool:
+    """把清单写进指定文件（原子覆盖）。`plan is None` 或空则**撤下文件**（留 .bak）。
 
     这是「落盘 = 清单最后一次状态」这条不变式的底层实现，抢课清单与蹲课清单
     共用（只是文件名不同）。先写 `.tmp` 再 `os.replace`：进程写一半被杀，
     磁盘上要么是完整的旧文件、要么是完整的新文件，绝不半截 JSON。
+
+    ⚠️ 这个函数**不判断**「这次清空是不是用户真的要清」—— 那是调用方（`_persist_plan`）
+    的责任。它只管执行：空清单就撤文件（`_discard_plan_file` 负责备份 + 日志）。
     """
     if path is None:
         return False
     try:
         if plan is None or not plan.items:
-            if path.exists():
-                path.unlink()
+            _discard_plan_file(path, reason)
             return True
         path.parent.mkdir(parents=True, exist_ok=True)
         data = plan.to_dict()
@@ -595,30 +637,51 @@ def _save_plan_to(path: Path | None, plan: Plan | None, *, semester: str = "") -
         data["semester"] = semester or ""
         tmp = path.with_name(path.name + ".tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        # 覆盖前先看一眼旧的有几项：**项数变小 = 有东西被丢掉了**，必须留痕。
+        # （2026-10-12：用户 3 项清单被一次同步换成空/更少，日志里一个字都没有。）
+        old_n = _count_items_in(path)
         os.replace(tmp, path)
+        if old_n > len(plan.items):
+            logger.warning(
+                "清单落盘：%d 项 → %d 项（少了 %d 项；%s）",
+                old_n, len(plan.items), old_n - len(plan.items),
+                reason or "调用方没说明",
+            )
         return True
     except Exception as e:
         logger.warning("清单落盘失败（内存中的清单不受影响）：%s", e)
         return False
 
 
-def save_plan_file(plan: Plan | None, *, semester: str = "") -> bool:
+def _count_items_in(path: Path | None) -> int:
+    """数一下这个清单文件里有几项（读不出/不存在都算 0）。"""
+    if path is None or not path.exists():
+        return 0
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return len(raw.get("items") or []) if isinstance(raw, dict) else 0
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def save_plan_file(plan: Plan | None, *, semester: str = "", reason: str = "") -> bool:
     """把清单写进**唯一那个**槽位：`<STATE_DIR>/plan.json`。
 
     「每一次有新清单出现就把上一次的清掉」在这里落地：全项目只有一个文件名、
     一次 `os.replace()` 原子覆盖。不按时间戳、不按哈希分文件，所以历史清单
-    **不会堆积**；`plan is None` 或空清单则直接删文件，语义最直白。
+    **不会堆积**；`plan is None` 或空清单则把文件撤下（备份 + 日志，见
+    `_discard_plan_file`）。
     """
-    return _save_plan_to(plan_path(), plan, semester=semester)
+    return _save_plan_to(plan_path(), plan, semester=semester, reason=reason)
 
 
-def save_wait_file(plan: Plan | None, *, semester: str = "") -> bool:
+def save_wait_file(plan: Plan | None, *, semester: str = "", reason: str = "") -> bool:
     """把蹲课清单写进独立槽位：`<STATE_DIR>/wait.json`（2026-10-01 立）。
 
     与抢课清单 `plan.json` 分开存 —— 蹲课是独立清单，不能和抢课互相覆盖。
     同样单槽原子覆盖，不堆积。
     """
-    return _save_plan_to(wait_path(), plan, semester=semester)
+    return _save_plan_to(wait_path(), plan, semester=semester, reason=reason)
 
 
 def _school_from_env() -> SchoolProfile | None:
@@ -1016,13 +1079,14 @@ class Runtime:
         return {"ok": True, "count": n, "meta": dict(self._plan_meta), "reason": ""}
 
     def clear_snapshot(self) -> bool:
-        """删掉磁盘上的快照（不影响内存里的清单）。
+        """删掉磁盘上的清单快照（不影响内存里的清单）。
 
         唯一用途：换学期对账时作废一份属于上一学期的快照。
+        撤之前同样留 `.bak` + 记日志（见 `_discard_plan_file`）。
         """
         with self._lock:
             self._snap_cache = (0.0, {})
-        return save_plan_file(None)
+        return save_plan_file(None, reason="作废磁盘快照（clear_snapshot）")
 
     def semester_key(self) -> str:
         """当前选课上下文所属学期（`2026-2027|1`）。没会话/不认识该字段时返回 ""。"""
@@ -1047,6 +1111,11 @@ class Runtime:
 
         `expect_rev=None` = 前端没带版本号（脚本 / CLI 这类一次性写入者），
         按「无条件覆盖」处理。⚠️ 界面**必须**带，否则这道保护形同虚设。
+
+        🔴 **这个接口永远不会「清空磁盘」**（2026-10-12 立）：
+          传空清单进来 = 内存清单变空，磁盘上那份**原样保留**（那是「上次保存的数据」
+          素材，跟内存这份没有从属关系）。真要清磁盘只有一条路：`clear_plan()`
+          （= `POST /api/plan/clear`，界面上是用户点「清空」并二次确认过的）。
         """
         with self._lock:
             if expect_rev is not None and expect_rev != self._plan_rev:
@@ -1058,29 +1127,45 @@ class Runtime:
             self._plan_rev += 1
             return self._plan_rev
 
-    def clear_plan(self) -> None:
-        """清空清单，连同落盘文件一起删掉。"""
+    def clear_plan(self) -> int:
+        """**显式**清空清单，连同落盘文件一起撤掉（撤之前留 `.bak`）。返回新版本号。
+
+        与「`set_plan` 传空清单」的区别是本方法存在的全部理由：
+        只有用户明确说要清空（界面点「清空」+ 二次确认 → `POST /api/plan/clear`）
+        才允许动磁盘上那份。返回新版本号是为了让前端把乐观锁的版本号跟上
+        （否则它下一次提交还会带着旧版本号，被自己刚写的这一版挡在 409 上）。
+        """
         with self._lock:
             self._plan = None
             self._plan_meta = {}
-            save_plan_file(None)
+            save_plan_file(None, reason="显式清空（POST /api/plan/clear）")
             self._snap_cache = (0.0, {})
             self._plan_rev += 1
+            return self._plan_rev
 
     def _persist_plan(self) -> None:
-        """把当前清单写进单槽文件；空清单 = 删文件。调用方需已持锁。
+        """把当前清单写进单槽文件；**空清单绝不动磁盘**。调用方需已持锁。
 
         这是「落盘 = 内存清单的最后一次状态」这条不变式的**唯一实现点**：
-        内存清单每变一次（`set_plan` / `start` / 清空），磁盘就跟着变成同一份。
+        内存清单每变一次（`set_plan` / `start`），磁盘就跟着变成同一份。
+
+        🔴 空清单时**一个字节都不动磁盘**（2026-10-12 修的真实数据丢失事故）：
+          磁盘那份是「上次保存的数据」素材。启动不自动恢复清单 ⇒
+          「内存空 / 磁盘有」是**常态** —— 这时任何一次同步（撤掉最后一门课、
+          界面空着提交一次）若被当成「清空」，用户攒的清单就悄悄没了。
+          清盘必须走显式入口：`clear_plan()` / 跨学期作废（`reconcile_plan_semester`）。
         """
         plan = self._plan
-        self._snap_cache = (0.0, {})   # 磁盘刚变过 → 快照元信息缓存作废
+        self._snap_cache = (0.0, {})   # 内存清单变了 → 快照元信息缓存作废
         if plan is None or not plan.items:
-            save_plan_file(None)
+            logger.info(
+                "收到空清单 → 磁盘上那份保持不动（这是常态：启动不自动恢复清单，"
+                "内存空 / 磁盘有；要清磁盘请走 clear_plan）"
+            )
             self._plan_meta = {}
             return
         sem = self.semester_key()
-        ok = save_plan_file(plan, semester=sem)
+        ok = save_plan_file(plan, semester=sem, reason="清单更新")
         self._plan_meta = (
             {
                 "path": str(plan_path()),
@@ -1137,7 +1222,9 @@ class Runtime:
             if stored and stored != current:
                 self._plan = None
                 self._plan_meta = {}
-                save_plan_file(None)
+                # 走 save_plan_file(None) 而不是直接 unlink：这里同样要先留 .bak 再撤
+                # （跨学期作废虽然"判据从宽"，但真删起来一样是用户辛苦攒的东西）。
+                save_plan_file(None, reason=f"跨学期作废（{stored} → {current}）")
                 self._snap_cache = (0.0, {})
                 if in_mem:
                     # 只有「内存那份被作废」才需要让前端的版本号跟着跳
@@ -1303,21 +1390,27 @@ class Runtime:
             self._wait_rev += 1
             return self._wait_rev
 
-    def clear_wait_plan(self) -> None:
+    def clear_wait_plan(self) -> int:
+        """**显式**清空蹲课清单 + 撤掉 wait.json（撤之前留 `.bak`）。返回新版本号。
+
+        与抢课侧同构：`set_wait_plan` 传空清单**不动磁盘**，只有这个入口才清盘。
+        """
         with self._lock:
             self._wait_plan = None
             self._wait_meta = {}
-            save_wait_file(None)
+            save_wait_file(None, reason="显式清空（POST /api/wait/clear）")
             self._wait_rev += 1
+            return self._wait_rev
 
     def _persist_wait_plan(self) -> None:
         plan = self._wait_plan
         if plan is None or not plan.items:
-            save_wait_file(None)
+            # ⚠️ 同抢课侧：空清单**不动磁盘**（蹲课界面有自己的「清空」→ /api/wait/clear）
+            logger.info("收到空蹲课清单 → wait.json 保持不动（要清磁盘请走 clear_wait_plan）")
             self._wait_meta = {}
             return
         sem = self.semester_key()
-        ok = save_wait_file(plan, semester=sem)
+        ok = save_wait_file(plan, semester=sem, reason="蹲课清单更新")
         self._wait_meta = (
             {
                 "path": str(wait_path()),
