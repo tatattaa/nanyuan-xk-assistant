@@ -849,16 +849,27 @@ function renderStartEcho(v) {
     return false;
   }
 
-  // 「拨到过去」的黄色告警，但**只在「确实没有正在跑的定时任务」时才亮**。
-  // 定时任务到点后，后端清单仍带着旧的（已过去的）start_at，轮询把拨轮值也刷成
-  // 过去时刻 —— 这时若照常亮「已经过去了」，会和 tickCountdown 的静默打架，
-  // 每 200ms 一亮一灭地闪（2026-10-01 用户反馈）。定时已到点属于正常收尾，不是拨错。
-  if (S.schedule && S.schedule.start_at && S.schedule.start_at <= serverNow()) {
-    if (_echoKey !== 'fired') { el.style.display = 'none'; _echoKey = 'fired'; }
-    _echoOk = false;
-    return false;
-  }
-
+  // 🔴 这里曾经有一段「后端那条 start_at 已经到点就别亮黄字」的守卫，写成
+  //    `return false` —— 于是它**顺手把「按钮可用不可用」也一起否掉了**
+  //    （`updateStartBtn` 的判据是 `!!v && !usable`）。用户 2026-10-13 报的
+  //    「落盘清单加入后，无论定时怎么选都无法开始抢课」就是它：
+  //
+  //      `Plan.start_at` 是**落盘的**，上一轮的定时时刻过去后并不会被清掉
+  //      （`load_plan_file` 有意原样读回，见 `smoke_persist.py` 那条往返断言），
+  //      于是 `/api/state.schedule.start_at` 会长期是一条**过去时**。
+  //      一旦清单里躺着这样一条，此后用户**无论拨到哪个未来时刻**按钮都是灰的；
+  //      而灰按钮又发不出那次能覆盖 start_at 的 `POST /api/plan` → **死锁**。
+  //
+  //    正解：可用性**只由「用户此刻拨的这个 v 是不是未来」决定**。
+  //    旧靶子已过点根本不参与判断 —— 它既不该让按钮变灰，也不该让提示消失
+  //    （用户拨了个真的过去的时刻，本来就该看到「已经过去了」）。
+  //    ⚠️ 顺带说明为什么可以整段删掉：原守卫是为了防「一亮一灭」——
+  //    那是**两条调用路径看法不一致**造成的（`tickCountdown` 走本函数、
+  //    `updateStartBtn` 也走本函数，但一个被守卫拦下、一个没被拦下，
+  //    `_echoKey` 在 'fired' 与正常键之间来回切 → display 每 200ms 翻一次）。
+  //    现在两条路径**都走下面同一条路径、算出同一个 `_echoKey`** → 不会再翻。
+  //    回归守卫：`tests/verify_stale_start_at.js`（② 与 ③ 是一对，防改过头）。
+  //
   // "YYYY-MM-DD HH:MM:SS" 直接喂给 new Date() 在部分浏览器会被当成 UTC，
   // 换成 `/` 分隔走的是"按本地时区解析"这条确定路径。
   const remain = (new Date(v.replace(/-/g, '/')).getTime() - serverNow() * 1000) / 1000;
