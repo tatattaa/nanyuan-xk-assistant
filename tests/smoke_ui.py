@@ -228,10 +228,11 @@ check("interval_ms 被如实带出（决定重试节奏）",
       bool(items) and items[0].get("interval_ms") == 900,
       f"(interval_ms={items[0].get('interval_ms') if items else None})")
 
-# 11b. ⭐ 次数闸上限**按派发方式入库时归一**（2026-10-13 用户拍板：串行 20 / 轮流 31）
-#      为什么在服务端做这一道：次数上限决定「界面显示 20 还是 31」。若某个陈旧前端
-#      （静态文件按需读盘、可能缓存）给串行发来 31，就会变成「界面显示 X 实际跑 Y」。
-#      夹在**入库那一刻**，`/api/state` 回给前端的就是执行值 —— 两套口径不会分家。
+# 11b. ⭐ 次数闸上限**按派发方式入库时归一**（2026-10-13：先分档 20/31，
+#      同日因未开放节拍改 1 秒把串行也提到 31 → 两档同值 31；入口仍是按模式取）。
+#      为什么在服务端做这一道：次数上限决定「界面显示几」。若某个陈旧前端
+#      （静态文件按需读盘、可能缓存）给某个模式发来超限的值，就会变成
+#      「界面显示 X 实际跑 Y」。夹在**入库那一刻**，`/api/state` 回给前端的就是执行值。
 _rev = None
 
 
@@ -253,13 +254,13 @@ s, mas = _post_plan([{"kch_id": "MA_RR", "kcmc": "轮流", "max_attempts": 99}],
 check("⭐ 轮流模式：超限的 99 被夹到 31", s == 200 and mas == [31], f"(HTTP {s}, max_attempts={mas})")
 
 s, mas = _post_plan([{"kch_id": "MA_S", "kcmc": "串行", "max_attempts": 99}], "serial")
-check("⭐ 串行模式：超限的 99 被夹到 20", s == 200 and mas == [20], f"(HTTP {s}, max_attempts={mas})")
+check("⭐ 串行模式：超限的 99 被夹到 31", s == 200 and mas == [31], f"(HTTP {s}, max_attempts={mas})")
 
 s, mas = _post_plan([{"kch_id": "MA_OK", "kcmc": "刚好", "max_attempts": 31}], "round_robin")
-check("⭐ 轮流模式：31 原样通过（没被夹成 20）", s == 200 and mas == [31], f"(max_attempts={mas})")
+check("⭐ 轮流模式：31 原样通过（没被夹）", s == 200 and mas == [31], f"(max_attempts={mas})")
 
 s, mas = _post_plan([{"kch_id": "MA_DEF", "kcmc": "不给值"}], "round_robin")
-check("⭐ 不传 max_attempts → 用默认 20（≤31，不被夹）", s == 200 and mas == [20],
+check("⭐ 不传 max_attempts → 用默认 31（= MAX_ATTEMPTS，不被夹）", s == 200 and mas == [31],
       f"(max_attempts={mas})")
 
 s, mas = _post_plan([{"kch_id": "MA_WAIT", "kcmc": "蹲课信号", "max_attempts": -1}], "round_robin")

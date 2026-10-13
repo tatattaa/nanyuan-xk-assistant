@@ -9,10 +9,13 @@
 
 //: ⭐ 「抢课」单项的尝试次数上限 —— **按派发方式取值**（2026-10-13 用户拍板）。
 //:
-//: · 串行（`serial`）      `MAX_ATTEMPTS`    = 20
+//: · 串行（`serial`）        `MAX_ATTEMPTS`    = 31
 //: · 轮流发送（`round_robin`）`MAX_ATTEMPTS_RR` = 31
-//:   为什么要给到 31：轮流模式下未开放的耐心是 60 秒、节拍 2 秒 → 30 轮，
-//:   留 1 次余量（详见 `engine/plan.py::MAX_ATTEMPTS_ROUND_ROBIN` 的说明）。
+//:   ⚠️ 两档 2026-10-13 起**同值**，但不是冗余：后端也是两个独立常量，
+//:   保留结构是为了任一侧将来要分叉时只改一处（详见 `engine/plan.py` 注释）。
+//:   串行为什么也是 31：未开放节拍改成 1 秒后，串行「每轮照旧吃额度」，
+//:   20 次只够 20 秒 < 30 秒耐心 → 次数闸会抢在耐心前收口、把判死原因说反；
+//:   31 × 1 = 31 秒 > 30 秒 → 耐心先到期。
 //:
 //: 🔴 这两行是 `engine/plan.py::MAX_ATTEMPTS` / `MAX_ATTEMPTS_ROUND_ROBIN`
 //:    以及 `max_attempts_for_mode()` 的**镜像**：前端零构建、没法 import 后端，
@@ -20,14 +23,19 @@
 //:
 //: ⚠️ 它只管「抢课」。将来「蹲课」（蹲退课名额）的时间尺度是小时级，
 //:    不要图省事把这个数调大 —— 那会把抢课也一起拖长。
-const MAX_ATTEMPTS = 20;
+const MAX_ATTEMPTS = 31;
 const MAX_ATTEMPTS_RR = 31;
+
+//: 「教务未开放」的**重抓节拍**（秒）：权威在 `engine/runner.py::NOT_OPEN_RETRY_WAIT_S`。
+//: 它等于「教务开放后界面多久知道」的上界，所以也写进说明文字里。
+//: 🔴 改一处必须改另一处。
+const NOT_OPEN_RETRY_WAIT_S = 1;
 
 //: 「教务未开放」的耐心（秒），同样是镜像：权威在
 //: `engine/runner.py::NOT_OPEN_GRACE_S`（轮流 60）/ `SERIAL_NOT_OPEN_GRACE_S`（串行 30），
 //: 取用入口 `not_open_grace_for_mode()`。🔴 **改一处必须改另一处** ——
 //: 它出现在「派发方式」的说明文字里，说错了就是在骗用户。
-//: （这两行只用于**显示**；真正的收口由后端计时决定。）
+//: （这三行只用于**显示**；真正的收口由后端计时决定。）
 const NOT_OPEN_GRACE_SERIAL_S = 30;
 const NOT_OPEN_GRACE_ROUND_ROBIN_S = 60;
 
@@ -3013,19 +3021,22 @@ function renderModeHint() {
     return;
   }
   const rr = ($('optRetryMode') || {}).value === 'round_robin';
-  // ⭐ 把「单项次数上限」也写进来（2026-10-13）：它跟着模式走（轮流 31 / 串行 20），
+  // ⭐ 把「单项次数上限」也写进来（2026-10-13）：它跟着模式走，
   //    而清单里那一行显示的值必须与这里说的一致 —— 用户才有依据判断「够不够」。
+  // ⭐ 也把「未开放多长时间能发现开放」写进来：那正是重抓节拍，用户最关心的就是它。
   el.innerHTML = rr
     ? '<strong>轮流发送</strong>：每回合给清单里每一项各发一个请求，'
       + '<strong>不等上一发回应</strong>就发下一项 —— 教务卡顿、某一发迟迟不回时，'
       + '其余课程照样能先提交一遍，不会一起干等。<br>'
       + `<span class="muted">单项最多尝试 <strong>${MAX_ATTEMPTS_RR}</strong> 次</span>；`
-      + `未开放时会先等最多 <strong>${notOpenGraceForMode('round_robin')} 秒</strong>（这段空转不计入次数）。<br>`
+      + `未开放时每 <strong>${NOT_OPEN_RETRY_WAIT_S} 秒</strong>重探一次，`
+      + `最多等 <strong>${notOpenGraceForMode('round_robin')} 秒</strong>（这段空转不计入次数）。<br>`
       + '代价：开抢瞬间火力是摊开的（不是集中赌第一门）。'
       + '若只押一门势在必得的课，用「串行」更划算。'
     : '<strong>串行</strong>：第 1 项抢到（或判定失败）才轮到第 2 项，火力集中在最优先的课上。<br>'
       + `<span class="muted">单项最多尝试 <strong>${MAX_ATTEMPTS}</strong> 次</span>；`
-      + `未开放时最多等 <strong>${notOpenGraceForMode('serial')} 秒</strong>。<br>`
+      + `未开放时每 <strong>${NOT_OPEN_RETRY_WAIT_S} 秒</strong>重探一次，`
+      + `最多等 <strong>${notOpenGraceForMode('serial')} 秒</strong>。<br>`
       + '⚠️ 但教务高峰很卡时，某一发请求迟迟不回来会把后面所有课一起冻住 —— '
       + '这种情况下改用「轮流发送」。';
 }

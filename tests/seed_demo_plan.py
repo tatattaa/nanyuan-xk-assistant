@@ -22,6 +22,13 @@ from __future__ import annotations
 import json
 import sys
 import urllib.request
+from pathlib import Path
+
+# 与 `engine/plan.py::MAX_ATTEMPTS` 保持一致（演示数据要跟真实界面同款）。
+# ⭐ 从**常量**取，不写字面量 —— 它已经改过两次（50 → 20 → 31），
+#    写死就会悄悄跟界面显示的值分家。
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from engine.plan import MAX_ATTEMPTS  # noqa: E402
 
 BASE = "http://127.0.0.1:8720"
 if "--base" in sys.argv:
@@ -124,7 +131,7 @@ def main() -> int:
             "kcmc": c["kcmc"], "jsxx": c["jsxx"], "xf": c["xf"],
             "cxbj": "0", "fxbj": "0", "priority": i,
             # 与 engine/plan.py::MAX_ATTEMPTS 保持一致（演示数据要跟真实界面同款）
-            "max_attempts": 20, "interval_ms": 800, "precheck": True,
+            "max_attempts": MAX_ATTEMPTS, "interval_ms": 800, "precheck": True,
             "slots": c["slots"],
         })
 

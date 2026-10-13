@@ -24,6 +24,7 @@ from core.drop import drop_state
 from engine import GrabbingRunner, Plan, PlanItem, Event, EventType, TaskState
 from engine.plan import max_attempts_for_mode as _mam  # noqa: E402
 from engine.runner import not_open_grace_for_mode as _grace  # noqa: E402
+from engine.runner import NOT_OPEN_RETRY_WAIT_S as _tick_s  # noqa: E402
 
 # ---- 离线断言（不碰网络）--------------------------------------------------
 _fails = []
@@ -533,24 +534,29 @@ _pc3.add(PlanItem(kch_id="SC1", jxb_id="jC", xf="2.0", priority=2))   # 同课�
 _pc3.add(PlanItem(kch_id="OTHER", jxb_id="jD", xf="1.5", priority=3))
 expect("⭐ 同课多班 → 学分只算一次（2.0 + 1.5 = 3.5，不是 7.5）", _pc3.total_credit() == 3.5)
 
-# ⭐ 次数闸上限**按派发方式取**（2026-10-13 用户拍板：串行 20 / 轮流 31）。
-#    `max_attempts_for_mode()` 是后端唯一取用入口（`ui/app.py` 入库防呆 +
-#    `engine/runner.py` 都用它）；前端 `app.js::maxAttemptsForMode()` 是镜像。
-expect("⭐ 串行 → 次数闸 20", _mam("serial") == 20, _mam("serial"))
+# ⭐ 次数闸上限**按派发方式取**（2026-10-13：先分档 20/31，同日因节拍改 1 秒
+#    把串行也提到 31 → 两档同值）。`max_attempts_for_mode()` 是后端唯一取用入口
+#    （`ui/app.py` 入库防呆 + `engine/runner.py` 都用它）；前端 `app.js::maxAttemptsForMode()` 是镜像。
+expect("⭐ 串行 → 次数闸 31", _mam("serial") == 31, _mam("serial"))
 expect("⭐ 轮流发送 → 次数闸 31", _mam("round_robin") == 31, _mam("round_robin"))
 expect("⭐ 认不出的写法按**默认模式**（round_robin）兜底 → 31",
        _mam("") == 31 and _mam("啥也不是") == 31 and _mam(None) == 31)
-expect("⭐ 中文别名也认（「串行」→ 20）", _mam("串行") == 20 and _mam("顺序") == 20)
-expect("⭐ `PlanItem.max_attempts` 的兜底默认仍 = 20（MAX_ATTEMPTS，串行那档）",
-       PlanItem(kch_id="X").max_attempts == 20, PlanItem(kch_id="X").max_attempts)
-# 🔴 两档必须**不同**：若谁把二者改成同一个数，上面几条会同时绿着通过而失去意义 ——
-#    所以再钉一次「它们不一样」这个事实本身。
-expect("⭐⭐ 两档确实是两个数（防止有人把它们改成同一个值后「全绿」）",
-       _mam("serial") != _mam("round_robin"))
-# ⭐ 未开放耐心也按模式取（串行 30 秒＝旧方案 / 轮流 60 秒）
-_expect_grace = _grace("round_robin")
-expect("⭐ 未开放耐心：轮流 60 秒", _expect_grace == 60.0, _expect_grace)
-expect("⭐ 未开放耐心：串行 30 秒（旧方案原值）", _grace("serial") == 30.0, _grace("serial"))
+expect("⭐ 中文别名也认（「串行」→ 31）", _mam("串行") == 31 and _mam("顺序") == 31)
+expect("⭐ `PlanItem.max_attempts` 的兜底默认 = 31（= MAX_ATTEMPTS）",
+       PlanItem(kch_id="X").max_attempts == 31, PlanItem(kch_id="X").max_attempts)
+# 🔴 真正该钉住的不是「两档不同」，而是**串行方案的自洽不等式**：
+#    串行模式下未开放每一轮照旧吃额度，所以「上限 × 节拍」必须 **>** 串行耐心 ——
+#    否则次数闸会抢在耐心前面收口，判死文案变成「达尝试上限未成功」
+#    （把「教务还没开」说成「次数用完了」）。2026-10-13 节拍 2→1 秒时
+#    20 × 1 = 20 < 30 就是这个不等式被打破，才把上限提到 31。
+expect("⭐⭐ 串行方案自洽：上限 × 未开放重抓节拍 > 串行耐心（否则判死原因会被说反）",
+       _mam("serial") * _tick_s > _grace("serial"),
+       f"{_mam('serial')} × {_tick_s} = {_mam('serial') * _tick_s} 需 > {_grace('serial')}")
+expect("⭐ 生产节拍 = 1 秒（用户 2026-10-13 要求：开放后最迟 1 秒被发现）",
+       _tick_s == 1.0, _tick_s)
+expect("⭐ 未开放耐心也按模式取（串行 30 秒＝旧方案 / 轮流 60 秒）",
+       _grace("round_robin") == 60.0 and _grace("serial") == 30.0,
+       f"rr={_grace('round_robin')} serial={_grace('serial')}")
 expect("⭐ 认不出的模式按 round_robin → 60 秒", _grace("") == 60.0 and _grace(None) == 60.0)
 
 # ---- 选课期关闭时的语义（2026-09-29 实测）-----------------------------------

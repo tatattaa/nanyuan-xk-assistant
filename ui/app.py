@@ -130,15 +130,15 @@ class PlanItemBody(BaseModel):
     fxbj: str = "0"
     priority: int = 0
     # ⭐ 这里只是**兜底默认**（前端没传 `max_attempts` 时才用），取
-    #    `engine/plan.py::MAX_ATTEMPTS`（串行那档 = 20）—— 别在这里写字面量。
+    #    `engine/plan.py::MAX_ATTEMPTS` —— 别在这里写字面量。2026-10-13 起为 31。
     # ⚠️ **真正的上限定在 `engine/plan.py::max_attempts_for_mode()`**：入库时按
-    #    `retry_mode` 夹一道（串行 20 / 轮流 31），不依赖前端是否给对。
+    #    `retry_mode` 夹一道（两档现同为 31），不依赖前端是否给对。
     #    前端的镜像在 `ui/static/app.js::MAX_ATTEMPTS` / `MAX_ATTEMPTS_RR`。
     max_attempts: int = MAX_ATTEMPTS
     interval_ms: int = 800
     # 单项时间预算（秒），0 = 不限。与 max_attempts 是两把不同的闸：
     # 次数闸管不住时间 —— 卡顿时一次尝试最坏 6 秒（TIMEOUT_CRITICAL 2+4），
-    # MAX_ATTEMPTS 次就是约 2 分钟。
+    # 31 次就是约 3 分钟。
     budget_s: float = 0.0
     precheck: bool = True
     # 该教学班的时段（Slot.as_dict() 列表）。让清单项在页面刷新后仍能画到课表上。
