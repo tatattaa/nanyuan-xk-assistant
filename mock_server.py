@@ -13,9 +13,13 @@
                （UI 默认 page_size=20 而抓包按页面 JS 的 10 抓，必然落到这级）
   3. nofilter：再忽略关键词字段（filter_list[*]）—— 模拟「搜索没生效」，
                返回该 Tab 第一页，比直接 404 友好
-  写接口（提交/退课，未抓包）→ 200 + {"flag":"0","msg":"模拟教务：写操作不支持回放"}
+  写接口（提交/退课，未抓包）→ 200，提交结果可经控制口切换（默认满员，见下）
   时间冲突预检（未抓包）    → 200 + {"flag":"1"} 按「无冲突」放行（否则会被读成冲突）
   其余未录取 → 404 + JSON 说明（client 会按「加密串错误/未知」语义抛错）
+
+提交结果控制口（2026-10-24，让「抢到」这条路径离线可回归）：
+  GET  /__mock__/submit-result   查当前设置
+  POST /__mock__/submit-result   设置，body {"result": "full|success|already_in_class"}
 
 只监听 127.0.0.1。凭据不校验（任何 Cookie 都放行），因为它本来就只服务于离线测试。
 """
@@ -34,6 +38,46 @@ from urllib.parse import parse_qsl, urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 logger = logging.getLogger("xk.mock")
+
+# --- 提交结果控制口（2026-10-24）---------------------------------------------
+# 抓包全程只读，写接口的「真实结果」抓不到。默认回「满员」能复现 FULL 分支，
+# 但「抢到」这条最重要的路径 offline 一直无法回归（只能 e2e_grab --go 真实占课位）。
+# 现在提交结果可通过控制接口切换：
+#
+#     GET  /__mock__/submit-result          → 查当前设置
+#     POST /__mock__/submit-result          → 设置，body: {"result": "..."}
+#
+# result 取值：
+#   full            flag="-1"（默认，满员 msg 四段格式，接 FULL 分支）
+#   success         flag="1"（选课成功 —— 接「抢到」分支）
+#   already_in_class flag="6"（该教学班已选中 —— 接「写超时但实际生效」的判定）
+#
+# 只监听 127.0.0.1 且只服务离线测试，控制口不加鉴权。
+_SUBMIT_RESULT_LOCK = threading.Lock()
+_SUBMIT_RESULT = "full"
+_SUBMIT_RESULT_ALLOWED = ("full", "success", "already_in_class")
+
+#: 各档位的提交响应体（形状对齐真实教务：flag + msg）
+_SUBMIT_BODIES = {
+    "full": {"flag": "-1", "msg": "0,J1,46,0"},
+    "success": {"flag": "1", "msg": "选课成功"},
+    "already_in_class": {"flag": "6", "msg": "该教学班已选中,不可重复提交"},
+}
+
+
+def _get_submit_result() -> str:
+    with _SUBMIT_RESULT_LOCK:
+        return _SUBMIT_RESULT
+
+
+def _set_submit_result(value: str) -> None:
+    if value not in _SUBMIT_RESULT_ALLOWED:
+        raise ValueError(
+            f"result 必须是 {'/'.join(_SUBMIT_RESULT_ALLOWED)} 之一，收到 {value!r}"
+        )
+    with _SUBMIT_RESULT_LOCK:
+        global _SUBMIT_RESULT
+        _SUBMIT_RESULT = value
 
 _VOLATILE_PAGE = {"kspage", "jspage"}
 _PREFIX_FILTER = "filter_list["
@@ -186,17 +230,42 @@ class _Handler(BaseHTTPRequestHandler):
         body = dict(parse_qsl(raw, keep_blank_values=True))
 
         path = urlsplit(self.path).path
+
+        # 控制口：切提交结果（放在所有业务匹配之前）
+        if path == "/__mock__/submit-result":
+            if method == "GET":
+                self._reply(200, json.dumps(
+                    {"result": _get_submit_result(),
+                     "allowed": list(_SUBMIT_RESULT_ALLOWED)},
+                    ensure_ascii=False), "control")
+            elif method == "POST":
+                try:
+                    payload = json.loads(raw) if raw else {}
+                    _set_submit_result(str(payload.get("result", "")))
+                    self._reply(200, json.dumps(
+                        {"ok": True, "result": _get_submit_result()},
+                        ensure_ascii=False), "control")
+                except (ValueError, json.JSONDecodeError) as e:
+                    self._reply(400, json.dumps({"ok": False, "msg": str(e)},
+                                                ensure_ascii=False), "control")
+            else:
+                self._reply(405, json.dumps({"ok": False, "msg": "用 GET/POST"},
+                                            ensure_ascii=False), "control")
+            return
+
         if any(h in path for h in _WRITE_PATH_HINTS):
             self.hits["write"] += 1
-            # 提交（xkBcZy）→ 回「满员」：flag="-1" + "辅教学班标志,教学班id,已选人数,本轮已选"
-            #   这样抢课/蹲课在 mock 下能走到真实的 FULL 分支（而非笼统的「未知错误」），
-            #   蹲课也正好能复现「满员持续重试」这条（2026-10-01 修的 bug 的回归场景）。
+            # 提交（xkBcZy）→ 结果由 /__mock__/submit-result 控制（默认「满员」）。
+            #   默认回满员（flag="-1" + "辅教学班标志,教学班id,已选人数,本轮已选"）：
+            #   抢课/蹲课能走到真实的 FULL 分支，蹲课也正好复现「满员持续重试」。
+            #   smoke_submit_live.py 会切成 success / already_in_class 回归「抢到」路径。
             # 退课（tuikBc）→ 保持「写操作不支持」的可读失败。
             if "xkBcZy" in path:
-                logger.info("[write ] %s %s（回满员：已选 46 人）", method, path)
-                self._reply(200, json.dumps({
-                    "flag": "-1", "msg": "0,J1,46,0",
-                }, ensure_ascii=False), "write")
+                result = _get_submit_result()
+                logger.info("[write ] %s %s（提交结果=%s：%s）", method, path,
+                            result, _SUBMIT_BODIES[result]["msg"])
+                self._reply(200, json.dumps(_SUBMIT_BODIES[result], ensure_ascii=False),
+                            "write")
             else:
                 logger.info("[write ] %s %s（写操作不支持回放）", method, path)
                 self._reply(200, json.dumps({
