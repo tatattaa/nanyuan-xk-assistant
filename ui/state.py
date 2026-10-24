@@ -1344,10 +1344,15 @@ class Runtime:
         return r is not None and not r.stopped and not r.done
 
     def start(self, plan: Plan) -> None:
-        """启动抢课。同一时刻只允许一个任务。"""
+        """启动抢课。同一时刻只允许一个任务，且与蹲课任务互斥。"""
         with self._lock:
             if self.running:
                 raise RuntimeError("已有抢课任务在运行，请先停止")
+            if self.wait_running:
+                raise RuntimeError(
+                    "蹲课任务正在运行，无法同时开始抢课 ——"
+                    "两者共用同一个教务会话，并行会把对方的一次性令牌刷废，请先停止蹲课"
+                )
             sess = self.require_session()
             self._plan = plan
             # 落盘一次：保证「self._plan 有内容 ⇒ 磁盘上也有」这条不变式恒成立
@@ -1424,10 +1429,23 @@ class Runtime:
         )
 
     def start_wait(self, plan: Plan) -> None:
-        """启动蹲课。同一时刻只允许一个蹲课任务（也不和抢课互斥，但各自只一个）。"""
+        """启动蹲课。同一时刻只允许一个蹲课任务，且与抢课任务互斥。
+
+        2026-10-24 起与抢课互斥（原来 docstring 明写「也不和抢课互斥」）。
+        原因：两个任务共用同一个 `sess.client`，而 ZfClient 的 store / tabs /
+        一次性令牌全是无锁共享状态 —— 蹲课一侧的重查会刷废抢课一侧正拿在
+        手里的 do_jxb_id（反之亦然），引擎层「任一时刻最多一个在途写请求」
+        的不变式只在单个 runner 内成立。与其给 client 加锁引入新的竞态面，
+        不如在入口直接互斥（副作用：共用的事件缓冲也不会再被两个任务互踩）。
+        """
         with self._lock:
             if self.wait_running:
                 raise RuntimeError("已有蹲课任务在运行，请先停止")
+            if self.running:
+                raise RuntimeError(
+                    "抢课任务正在运行，无法同时开始蹲课 ——"
+                    "两者共用同一个教务会话，并行会把对方的一次性令牌刷废，请先停止抢课"
+                )
             sess = self.require_session()
             self._wait_plan = plan
             self._persist_wait_plan()
