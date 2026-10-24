@@ -1214,11 +1214,11 @@ def parse_full_msg(msg: str) -> dict[str, str] | None:
     }
 
 
-def _classify_plain(resp: RawResponse):
+def _classify_plain(resp: RawResponse) -> FailureKind:
+    """整页 / 非 JSON 响应的兜底语义判定（关键词表见 core/errors.py）。"""
     from core.errors import classify_text
 
-    k = classify_text(resp.text)
-    return k if k is not FailureKind.UNKNOWN else FailureKind.UNKNOWN
+    return classify_text(resp.text)
 
 
 def _classify_submit_failure(flag: str, msg: str) -> FailureKind:

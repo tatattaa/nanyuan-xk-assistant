@@ -314,10 +314,8 @@ class Credential:
 #      或在 UI 里选择学校（阶段二）。
 #
 # 字段未出现在 JSON 里的，沿用内置默认值（partial override）。
+# （json / os 已在文件顶部 import 为 _json / _os —— 2026-10-24 删掉这里的重复导入）
 # ---------------------------------------------------------------------------
-
-import json as _json
-import os as _os
 
 # JSON 里的字段名 → SchoolProfile dataclass 字段名（其余字段保持默认）
 _SCHOOL_JSON_FIELDS: dict[str, str] = {

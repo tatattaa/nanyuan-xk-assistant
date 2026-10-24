@@ -26,6 +26,7 @@ import tempfile
 import time
 import urllib.request
 from pathlib import Path
+from urllib.parse import urlsplit
 
 logger = logging.getLogger("xk.browser")
 
@@ -38,15 +39,23 @@ _DEBUG_PORT_MAX = 9696
 
 
 def _find_browser() -> str | None:
-    """找 Edge / Chrome 可执行文件。Edge 优先（Windows 自带）。"""
+    """找 Edge / Chrome 可执行文件。Edge 优先（Windows 自带）。
+
+    ⚠️ 用户级安装路径只能用 %LOCALAPPDATA% 拼出来 —— 不能写死 `C:\\Users\\<名>\\...`
+    （那是开发者本机的私货，换台机器就是死路径；2026-10-24 修正）。
+    """
+    local = os.environ.get("LOCALAPPDATA", "")
     candidates = [
         r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
         r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
         r"C:\Program Files\Google\Chrome\Application\chrome.exe",
         r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-        r"C:\Users\32768\AppData\Local\Google\Chrome\Application\chrome.exe",
-        r"C:\Users\32768\AppData\Local\Microsoft\Edge\Application\msedge.exe",
     ]
+    if local:
+        candidates += [
+            os.path.join(local, r"Google\Chrome\Application\chrome.exe"),
+            os.path.join(local, r"Microsoft\Edge\Application\msedge.exe"),
+        ]
     for c in candidates:
         if os.path.exists(c):
             return c
@@ -111,8 +120,10 @@ def _inject_and_navigate(
         _call(1, "Network.enable")
 
         # 注入 Cookie（含 HttpOnly 的 JSESSIONID）。domain 不带前导点。
-        for name, value in cookies.items():
-            _call(2, "Network.setCookie", {
+        # ⚠️ 每条 setCookie 必须用**递增**的消息 id —— 曾经全部复用 id=2，
+        #    仅靠「按顺序消费响应」才碰巧正确（2026-10-24 修正）。
+        for i, (name, value) in enumerate(cookies.items()):
+            _call(10 + i, "Network.setCookie", {
                 "name": name,
                 "value": value,
                 "url": f"https://{host}/",
@@ -152,11 +163,16 @@ def open_school_browser(cookie_header: str, school_url: str) -> bool:
     if not cookies:
         return False
 
-    host = DEFAULT_SCHOOL_HOST
+    # Cookie 注入目标域：从 school_url 现场拆出来（换一所学校照样工作）。
+    # school_url 为空才退回默认校 —— 别把 DEFAULT_SCHOOL_HOST 当唯一真相。
+    if school_url:
+        host = urlsplit(school_url).netloc or DEFAULT_SCHOOL_HOST
+    else:
+        host = DEFAULT_SCHOOL_HOST
     target_url = school_url or f"https://{host}/"
 
     # 独立 profile（不碰用户日常浏览器）
-    profile = Path(tempfile_dir()) / "xk_browser_profile"
+    profile = Path(tempfile.gettempdir()) / "xk_browser_profile"
     try:
         port = _free_port()
     except RuntimeError as e:
@@ -173,6 +189,8 @@ def open_school_browser(cookie_header: str, school_url: str) -> bool:
             f"--user-data-dir={profile}",
             f"--remote-debugging-port={port}",
             "--remote-debugging-address=127.0.0.1",
+            # 只绑 127.0.0.1 的本机调试通道；新版 Chromium 要求显式放行来源才肯
+            # 接受外部 WS 连接（websocket-client 不带 Origin 头），此开关因此必需。
             "--remote-allow-origins=*",
             "--no-first-run",
             "--no-default-browser-check",
@@ -190,8 +208,3 @@ def open_school_browser(cookie_header: str, school_url: str) -> bool:
     except Exception as e:
         logger.warning("注入登录态到浏览器失败：%s", e)
         return False
-
-
-def tempfile_dir() -> str:
-    """临时目录（独立 profile 存这里）。"""
-    return str(Path(tempfile.gettempdir()))
