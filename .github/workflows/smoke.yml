@@ -1,0 +1,71 @@
+# 离线自检 CI —— 全套 smoke_* 都不打真实教务，适合在 CI 上每 push 跑一遍。
+#
+# 说明：
+# · windows-latest：项目以 Windows 为第一目标（托盘 / 单实例锁 / 路径处理都有
+#   Windows 分支），先保真实目标平台；其余平台的兼容性以后有需要再加矩阵。
+# · 两个隔离实例（8720 给 smoke_sse、8721 给 smoke_ui）用 XK_STATE_DIR=off
+#   纯内存跑，不落盘、互不污染（serve.py 按端口隔离落盘目录，这里干脆关掉）。
+# · smoke_drop_live 需要真实教务活会话，只能人工验收 —— 跳过（e2e_live 系列
+#   同理，本来就不在 smoke_* 通配里）。
+
+name: offline-smoke
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  smoke:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: 起两个隔离实例（纯内存）
+        shell: bash
+        run: |
+          export XK_STATE_DIR=off
+          python serve.py --port 8720 --no-browser &
+          python serve.py --port 8721 --no-browser &
+          ok20=000; ok21=000
+          for i in $(seq 1 30); do
+            ok20=$(curl -s -o /dev/null -w "%{http_code}" --noproxy '*' --max-time 2 http://127.0.0.1:8720/api/state || true)
+            ok21=$(curl -s -o /dev/null -w "%{http_code}" --noproxy '*' --max-time 2 http://127.0.0.1:8721/api/state || true)
+            [ "$ok20" = "200" ] && [ "$ok21" = "200" ] && break
+            sleep 2
+          done
+          echo "8720=$ok20 8721=$ok21"
+          [ "$ok20" = "200" ] && [ "$ok21" = "200" ]
+
+      - name: 跑离线自检（smoke_*）
+        shell: bash
+        run: |
+          export XK_BASE=http://127.0.0.1:8721
+          export XK_STATE_DIR=off
+          fails=0
+          for f in tests/smoke_*.py; do
+            case "$f" in
+              *smoke_drop_live*)
+                echo "SKIP  $f（需要真实教务活会话，仅人工验收）"; continue;;
+            esac
+            if python "$f"; then
+              echo "PASS  $f"
+            else
+              echo "FAIL  $f"; fails=$((fails+1))
+            fi
+          done
+          echo "失败数: $fails"
+          exit $fails
