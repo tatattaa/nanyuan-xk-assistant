@@ -1,5 +1,8 @@
 # === 敏感数据（含 Cookie / 学号 / 抓包原始流量）—— 绝不提交 ===
-captures/
+# captures/ 整目录不提交，但 README 例外：它是「这里为什么敏感、
+# 新抓包入库前必须先跑 tests/desensitize_captures.py」的警示，需要随仓库走。
+captures/*
+!captures/README.md
 state/
 logs/
 
