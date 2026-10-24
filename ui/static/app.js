@@ -3952,7 +3952,13 @@ function renderTaskList(items) {
 
 function subscribe() {
   if (S.evtSource) { S.evtSource.close(); S.evtSource = null; }
-  const es = new EventSource('/api/events/stream?since=' + S.seq);
+  // ⚠️ EventSource 无法自定义请求头。开了 --lan 口令时必须把 key 拼进 URL
+  //   （后端中间件接受 ?key=，见 ui/app.py 的 _guard），否则 /api/events/stream
+  //   会永远 401 —— 表现为：局域网访问时抢课/蹲课的实时日志整段不显示，
+  //   只剩 3 秒轮询的 /api/state 兜底。2026-10-24 修复。
+  const key = localStorage.getItem('xk_access_key');
+  const qs = 'since=' + S.seq + (key ? '&key=' + encodeURIComponent(key) : '');
+  const es = new EventSource('/api/events/stream?' + qs);
   S.evtSource = es;
 
   es.onmessage = (m) => {

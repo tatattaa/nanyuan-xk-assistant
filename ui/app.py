@@ -344,6 +344,10 @@ def create_app() -> FastAPI:
     # ⭐ 另放行 /api/presence（2026-10-02）：它是「页面是否还开着」的在线信号，
     #    不回传任何数据、无泄露风险；放行才能让「停在访问码页时关浏览器」也触发
     #    后端自动退出（EventSource 无法自定义请求头，带口令很别扭）。
+    # ⚠️ /api/events/stream **刻意不放行**（2026-10-24 注）：它回传任务日志，
+    #    不能像 presence 那样裸奔。EventSource 带不了请求头，所以前端把口令拼进
+    #    `?key=`（见 app.js subscribe()）——本中间件本来就接受 `?key=`，正好承接。
+    #    改动这里之前先确认前端 subscribe() 的拼参方式没被改掉。
     _key = _access_key()
 
     @app.middleware("http")
