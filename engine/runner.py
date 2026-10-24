@@ -470,6 +470,26 @@ class GrabbingRunner:
         """同步执行整个计划，返回执行后的 plan。"""
         try:
             return self._run_inner()
+        except Exception as e:  # noqa: BLE001
+            # 兜底：_run_inner 内部只接 XKError，跑出别的异常（编程错误 / 替身
+            # 行为不符 / 平台怪癖）原本会**线程静默死亡** —— `_finished` 在
+            # finally 里照常置位，但 PLAN_DONE 永不发出、若干项永远停在
+            # RUNNING，SSE 的 done 帧条件（要求所有项到终态）永不满足，
+            # 日志流会一直挂着。2026-10-24 起把异常转成显式失败收尾：
+            # 未到终态的项全部标 ABORTED，PLAN_DONE 照发，界面能看到原因。
+            self._log(
+                EventType.LOG,
+                None,
+                f"引擎内部错误，本轮强制收尾：{e.__class__.__name__}: {e}",
+            )
+            self._mark_remaining(TaskState.ABORTED)
+            self._emit(
+                Event(
+                    type=EventType.PLAN_DONE,
+                    message=f"计划异常终止：成功 {len(self.plan.won)} / 共 {len(self.plan.items)}",
+                )
+            )
+            return self.plan
         finally:
             # 无论正常结束还是异常退出，都要让上层知道「这一轮完了」
             self._finished.set()
@@ -928,6 +948,11 @@ class GrabbingRunner:
             rounds += 1
             progressed = False
             for item in list(alive):
+                if self._stop.is_set():
+                    # 一回合连发 N 发的路径必须逐发检查：上一发撞出「整轮停」
+                    # （会话失效，2026-10-24 起 _tick_* 会置 _stop）时，同一回合里
+                    # 排在后面的项不许再发 —— 否则死会话还要白吃 N-1 个请求。
+                    break
                 tk = self._tick_of(item)
                 if tk.finished or item.state not in (TaskState.PENDING, TaskState.RUNNING):
                     alive.remove(item)      # 已被互斥跳过 / 已在别处判死
@@ -1098,10 +1123,11 @@ class GrabbingRunner:
     def _tick_resolve(self, item: PlanItem, tk: _Tick) -> int:
         """相位 1：补齐 do_id（预热没成功 / 立即模式下必走这条路）。
 
-        单独相位 + 独立重试预算（`RESOLVE_TRIES_MAX`），理由与旧 `_ensure_do_id` 相同：
-        解析走 `query_classes`，同样会撞网络抖动，**不能**让它一次失败就判死
-        （那会让「网络类可重试」在这条路径上完全失效），也不能让它吃掉
-        `item.attempts`（那是留给提交的额度）。
+        单独相位 + 独立重试预算（`RESOLVE_TRIES_MAX`）：解析走 `query_classes`，
+        同样会撞网络抖动，**不能**让它一次失败就判死（那会让「网络类可重试」
+        在这条路径上完全失效），也不能让它吃掉 `item.attempts`（那是留给提交的
+        额度）—— 理由沿自旧 `_ensure_do_id`（2026-10-01 起被本相位机取代，
+        2026-10-24 删除，避免两处真相）。
         """
         if item.do_id:
             tk.phase = _Phase.PRECHECK
@@ -1113,8 +1139,14 @@ class GrabbingRunner:
         except XKError as e:
             label = KIND_LABEL.get(e.kind, e.kind.value)
             if e.kind is FailureKind.SESSION_EXPIRED:
-                # 登录态没了不可自愈 → 立刻停（上层会提示重新登录）
+                # 登录态没了不可自愈 → 立刻停（上层会提示重新登录）。
+                # ⚠️ 必须 `_stop.set()`：预热相撞会话失效就是整轮停（见 _prewarm），
+                # 开火相原本却只中止当前项 —— 剩下的项会继续对着死会话逐个烧完
+                # 尝试额度，每项再各推一条 NEED_LOGIN，除了刷屏什么也换不回来。
+                # 2026-10-24 起与预热相对齐：当前项 ABORTED，剩余项由 drive 循环
+                # 收尾（_mark_remaining），一个多余的请求都不再发。
                 self._handle_fatal(e)
+                self._stop.set()
                 item.state = TaskState.ABORTED
                 return _FINISH
             if e.kind is FailureKind.NOT_OPEN:
@@ -1392,7 +1424,11 @@ class GrabbingRunner:
             try:
                 self._grab_context(force=True, reason="提交被本地闸门挡下")
             except XKError as e:
+                # 与 _tick_resolve 的 SESSION_EXPIRED 分支同口径（2026-10-24）：
+                # 会话失效不可自愈，整轮停而不是让剩余项对着死会话烧额度。
                 self._handle_fatal(e)
+                if e.kind is FailureKind.SESSION_EXPIRED:
+                    self._stop.set()
                 item.state = TaskState.ABORTED
                 return _FINISH
             if self.client.is_open and not was_open:
@@ -1716,94 +1752,6 @@ class GrabbingRunner:
             f"已解析教学班（{note}）：{picked.sksj or ''} {picked.jsxx or ''} "
             f"({picked.yxzrs}/{picked.jxbrl})",
         )
-
-    def _ensure_do_id(self, item: PlanItem) -> bool:
-        """确保 item 手里有可用的 `do_jxb_id`。返回 True = 可以继续往下走（去提交）。
-
-        ⚠️ **本方法自 2026-10-01 起已不再被调用**（相位机 `_tick_resolve` 取代了它）。
-        保留只作设计参考 —— 下面那张表里的**语义**（未开放 → 带着空令牌进提交相位等开放）
-        仍是现行设计，但改耐心 / 改闸门时**只需要改 `_tick_resolve` + `_tick_submit`**，
-        别把这里的副本当成第二处真相（它连日志措辞都不一致：「重试循环」vs「提交循环」）。
-
-        三种结局：
-
-        | 情形 | 返回 | 说明 |
-        |---|---|---|
-        | 拿到令牌 | True | 正常去提交 |
-        | 教务**未开放**（NOT_OPEN） | True，但令牌仍为空 | 带着空令牌进提交循环 |
-        | 其它明确失败 / 重试预算耗尽 | False | 已写好 `item.state`，调用方直接 return |
-
-        ⚠️ 为什么要自带重试：解析靠 `query_classes`，它同样会撞上网络抖动 / 超时。
-        旧写法一次失败就 `ABORTED` —— 那会让「网络类可重试」这条策略在
-        **这条路径上完全失效**（提交循环根本轮不到）。
-        预算用独立常量，**不吃** `item.attempts`（那是留给提交的，别让解析花光）。
-
-        ⭐ 「未开放」为什么不当失败：这是「提前点了开始」的**常态**，定时模式下
-        预热相本来就一个教学班都解析不到、开火时必然走到这里。
-        在提交循环里，NOT_OPEN 分支有 `NOT_OPEN_GRACE_S` 的耐心 + 每轮重抓上下文，
-        教务一开放就会自己把教学班解析出来（空 `do_id` 必被判为「令牌可疑」）。
-        在这里判死，等于把整项丢掉。
-        ⚠️ 安全性：NOT_OPEN 只可能在**未开放**时抛出，此刻 `is_open` 必为 False，
-        所以进循环后第一次 `submit` 会被本地闸门挡下（**零请求**），不会盲发空令牌。
-        """
-        if item.do_id:
-            return True
-        tries = 0
-        while not item.do_id:
-            tries += 1
-            try:
-                self._resolve_do_id(item)
-            except XKError as e:
-                label = KIND_LABEL.get(e.kind, e.kind.value)
-                if e.kind is FailureKind.SESSION_EXPIRED:
-                    # 登录态没了不可自愈 → 立刻停（上层会提示重新登录）
-                    self._handle_fatal(e)
-                    item.state = TaskState.ABORTED
-                    return False
-                if e.kind is FailureKind.NOT_OPEN:
-                    self._log(
-                        EventType.LOG, item,
-                        "教务尚未开放，先带着空令牌进重试循环等它开放"
-                        "（开放后会自动解析教学班）",
-                    )
-                    return True
-                if not e.kind.retryable() or tries >= RESOLVE_TRIES_MAX:
-                    if e.kind.retryable():
-                        item.state = TaskState.SKIPPED
-                        self._log(
-                            EventType.GIVE_UP, item,
-                            f"试了 {tries} 次仍未解析到教学班（{label}），放弃该项：{e}",
-                            kind=e.kind,
-                        )
-                    else:
-                        self._handle_fatal(e)
-                        item.state = TaskState.ABORTED
-                    return False
-                self._log(
-                    EventType.LOG, item,
-                    f"解析教学班没成功（{label}，第 {tries}/{RESOLVE_TRIES_MAX} 次），"
-                    f"稍后重试：{e}",
-                )
-            else:
-                if item.do_id:
-                    return True
-                if tries >= RESOLVE_TRIES_MAX:
-                    break
-                self._log(
-                    EventType.LOG, item,
-                    f"这次没挑到可用教学班（第 {tries}/{RESOLVE_TRIES_MAX} 次），稍后重试",
-                )
-            if self._stop.wait(item.interval_ms / 1000.0):
-                item.state = TaskState.ABORTED
-                return False
-
-        item.state = TaskState.SKIPPED
-        self._log(
-            EventType.GIVE_UP, item,
-            "未解析到可用教学班（可能已选满，或本轮该类别没有可选班级）",
-            kind=FailureKind.NOT_OPEN,
-        )
-        return False
 
     def _refresh_do_id(self, item: PlanItem) -> bool:
         """重查教学班、给**同一个班**换上新令牌（铁律 #5），成功返回 True。
