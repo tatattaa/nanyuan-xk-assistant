@@ -194,8 +194,10 @@ expect("查询全部早于开火", all(m < fire_mono for m in queries))
 
 # --- 相序 2（关键设计决策）：预检必须在开火之后 ---
 pre_checks = [m for n, m, _ in cli.calls if n == "precheck"]
+# 开火瞬间立即预检时，monotonic 采样可能与 fire 事件同刻（差值 0.000s），
+# 留 1ms 容差，避免把「准时预检」误判成「预热期预检」。
 expect("预检全部晚于开火（避免预检结果过期）",
-       bool(pre_checks) and all(m > fire_mono for m in pre_checks),
+       bool(pre_checks) and all(m >= fire_mono - 0.001 for m in pre_checks),
        f"precheck {len(pre_checks)} 次，最早 {min(pre_checks) - fire_mono:+.3f}s 相对开火")
 
 # --- 相序 3：A 提交成功后才预检 B，否则「自己刚选上的课」造成的冲突会被漏判 ---

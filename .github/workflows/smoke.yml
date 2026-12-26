@@ -38,6 +38,8 @@ jobs:
         shell: bash
         run: |
           export XK_STATE_DIR=off
+          export PYTHONUTF8=1
+          export PYTHONIOENCODING=utf-8
           python serve.py --port 8720 --no-browser &
           python serve.py --port 8721 --no-browser &
           ok20=000; ok21=000
@@ -55,11 +57,20 @@ jobs:
         run: |
           export XK_BASE=http://127.0.0.1:8721
           export XK_STATE_DIR=off
+          # Windows runner 的 Python 默认 cp1252，测试里的中文/符号会打印失败。
+          export PYTHONUTF8=1
+          export PYTHONIOENCODING=utf-8
           fails=0
           for f in tests/smoke_*.py; do
             case "$f" in
               *smoke_drop_live*)
                 echo "SKIP  $f（需要真实教务活会话，仅人工验收）"; continue;;
+              *smoke_serial_live*|*smoke_submit_live*)
+                echo "SKIP  $f（依赖本机新鲜抓包，CI 不提供）"; continue;;
+              *smoke_replay*)
+                if [ ! -f captures/2026-09-29-open/summary.json ]; then
+                  echo "SKIP  $f（抓包数据未入库）"; continue
+                fi;;
             esac
             if python "$f"; then
               echo "PASS  $f"
