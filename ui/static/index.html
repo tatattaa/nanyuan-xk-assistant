@@ -6,7 +6,9 @@
 <title>南苑抢课助手</title>
 <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
 <link rel="alternate icon" type="image/png" href="/static/icon-32.png">
-<link rel="stylesheet" href="/static/style.css">
+<link rel="stylesheet" href="/static/style.css?v=clean2">
+<link rel="stylesheet" href="/static/shell.css?v=clean5">
+<link rel="stylesheet" href="/static/glass.css?v=clean3">
 </head>
 <body>
 
@@ -32,21 +34,11 @@
   </div>
 </div>
 
-<header class="topbar" id="topbar" style="display:none">
-  <h1>南苑抢课助手 <span class="ver" data-ver></span></h1>
-  <span class="sub" id="schoolName">正方教务</span>
-  <span class="spacer"></span>
-  <span class="pill semester" id="pillSemester" title="当前选课轮次与选课时间（来自教务选课首页）">学期信息</span>
-  <span class="pill" id="pillSession"><span class="dot"></span>未登录</span>
-  <span class="pill" id="pillOpen"><span class="dot"></span>状态未知</span>
-  <span class="pill" id="pillClock" title="本地时钟与教务服务器的偏差。定时开抢全靠它。"><span class="dot"></span>时钟未校准</span>
-  <span class="pill" id="pillTask"><span class="dot"></span>空闲</span>
-  <button class="tiny danger" id="btnDrop" title="清除本机会话，回到登录页" style="display:none">退出登录</button>
-</header>
-
 <!-- ⭐ 登录门（2026-10-01）：未登录时只显示这一张登录卡，登录成功后才进入南苑抢课助手主体。
      由 renderGate() 控制 #loginGate 与 #mainApp 的显隐。 -->
 <div id="loginGate" class="gate">
+  <!-- 登录门没有顶栏，校园网入口单独钉在右上角（登录不上教务时往往正需要先连校园网） -->
+  <button class="tiny net-entry" id="netEntryGate" data-net-open title="保存校园网账号，开机自动认证一次">校园网自动登录</button>
   <div class="login-card">
     <div class="login-brand">
       <img class="login-logo" src="/static/icon.svg" alt="南苑抢课助手">
@@ -79,367 +71,479 @@
   <div class="site-footer" data-footer></div>
 </div>
 
-<!-- 南苑抢课助手主体：登录成功后才显示 -->
-<div id="mainApp" class="wrap" style="display:none">
+<!-- 南苑抢课助手主体：登录成功后才显示。
+     布局 = 可伸缩侧边导航 + 顶部工具栏 + 内容卡片网格（每个导航项对应一个 .page 面板）。 -->
+<div id="mainApp" class="app-shell" style="display:none">
 
-  <!-- 学生学业情况统计：从教务「学生学业情况统计查询」拉取，展示基础信息 + 各课程性质学分对照 -->
-  <section class="card" id="academicCard" style="display:none">
-    <header>
-      <span>学业情况</span>
-      <span class="spacer"></span>
-      <button class="tiny" id="btnAcademic" title="重新向教务拉取一次学业情况统计">刷新</button>
-    </header>
-    <div class="body tight">
-      <div id="academic" class="academic-wrap"><div class="empty">尚未加载学业情况统计</div></div>
+  <header class="topbar" id="topbar" style="display:none">
+    <button class="icon-btn" id="btnSidebarToggle" aria-label="折叠/展开侧栏" title="折叠 / 展开侧栏">☰</button>
+    <div class="tb-brand">
+      <h1>南苑抢课助手 <span class="ver" data-ver></span></h1>
+      <span class="sub" id="schoolName">正方教务</span>
     </div>
-  </section>
+    <span class="tb-ctx" id="pillSemester" title="当前选课轮次与选课时间（来自教务选课首页）"><span class="tb-ctx-main muted">学期信息</span></span>
+  </header>
 
-  <!-- 课表：已抢（抢到手的） / 已选（教务给的，不可退） / 待选（清单里还没抢的），一眼看出会不会撞 -->
-  <section class="card">
-    <header>
-      <span>课表</span>
-      <span class="legend">
-        <i class="lg won"></i>已抢
-        <i class="lg sel"></i>已选
-        <i class="lg pend"></i>待选（清单）
-        <i class="lg mutex"></i>清单内互斥
-        <i class="lg hard"></i>与已选时间冲突
-        <i class="lg soft"></i>与已选节次重叠
-      </span>
-      <span class="spacer"></span>
-      <label class="muted" for="weekFilter">周次</label>
-      <select id="weekFilter" style="width:auto;min-width:96px" title="只看某一周的课；「全部」则把所有周次的课都画上">
-        <option value="0">全部</option>
-      </select>
-      <span class="muted" id="ttHint"></span>
-    </header>
-    <div class="body tight">
-      <div id="timetable" class="tt-wrap"><div class="empty">建立会话后自动读取已选课程</div></div>
-    </div>
-    <div class="body">
-      <div class="note" id="ttNote">
-        待选课<strong>允许时间冲突</strong>（抢课期间已抢/已选都会变，硬拦反而会误伤）：
-        冲突只做标注与提示。清单顺序就是抢课顺序，<strong>真的撞时间</strong>的
-        （同一天、节次有交集、<strong>周次也有交集</strong>）只能上成其中一门 ——
-        谁先抢到，与之相撞的自动不再提交，省服务端配额；
-        只是节次占位重叠、周次错开的不会互相影响。
-      </div>
-    </div>
-  </section>
-
-  <div class="cols">
-
-    <!-- 第 2 步：筛选课程（左列）
-         ⭐ 2026-10-01 用户要求：把教务选课页的「筛选」工具搬下来做成筛选器，
-            另加一个「只看与已选时间冲突」。
-             这些条件**全部由教务服务端执行**（课程列表接口不返回上课时间等字段），
-             值由 JS 拼成查询参数（见 buildFilterQuery）。 -->
-    <section class="card col-left">
-      <header>
-        <span class="step">2</span>
-        <span>筛选课程</span>
-        <span class="spacer"></span>
-        <button class="tiny" id="btnFilterReset" title="清空所有筛选条件，恢复列出全部课程">重置</button>
-      </header>
-      <div class="body">
-        <div class="filter-grid">
-          <span class="flabel">上课星期</span>
-          <div class="chips" id="fSksj" data-filter="sksj"></div>
-
-          <span class="flabel">上课节次</span>
-          <div class="chips" id="fSkjc" data-filter="skjc"></div>
-
-          <span class="flabel">学分</span>
-          <input type="text" class="fsel" id="fXf" data-filter="xf"
-                 placeholder="如 2（留空=不限）">
-
-          <span class="flabel">是否重修</span>
-          <select class="fsel" id="fCx" data-filter="cx">
-            <option value="">不限</option>
-            <option value="0">非重修</option>
-            <option value="1">重修</option>
-          </select>
-
-          <span class="flabel">有无余量</span>
-          <select class="fsel" id="fYl" data-filter="yl">
-            <option value="">不限</option>
-            <option value="1">有余量</option>
-            <option value="0">无余量</option>
-          </select>
-
-          <span class="flabel">只看时间冲突</span>
-          <select class="fsel" id="fSksjct" data-filter="sksjct"
-                  title="只看与「已选课程」上课时间冲突的课（我方新增，教务原生没开这个开关）">
-            <option value="">不限</option>
-            <option value="1">只看冲突</option>
-            <option value="0">只看不冲突</option>
-          </select>
-        </div>
-        <div class="note info" id="filterHint" style="margin-top:10px;display:none"></div>
-      </div>
-    </section>
-
-    <!-- 第 3 步：搜索课程（右列，占 7 份）
-         ⭐ 2026-10-01 用户调整：把「搜索课程」和「搜索结果」合并成**一张卡**，
-            搜索框放在结果列表上面，这张合并卡作为整体放到「筛选课程」右侧。
-             即：左列 = 筛选课程 + 抢课清单；右列 = 搜索框 + 结果列表。 -->
-    <section class="card col-right">
-      <header>
-        <span class="step">3</span>
-        <span>搜索课程</span>
-        <span id="courseResultTitle"></span>
-        <span class="spacer"></span>
-        <span class="muted" id="courseCount"></span>
-        <!-- 「上次搜到的课程」：落盘的搜索结果（按课程类别分桶）。
-             未开放期教务查不了课，点它就能把上次这个类别搜到的课程拿出来看。
-             ⭐ 由 renderCoursesSnapBtn() 控制显隐：**只在教务未开放期显示**
-                （开放期「搜索」就是实时的，这个离线入口只会碍眼）。 -->
-        <button class="tiny" id="btnCoursesSnap" style="display:none"
-                title="加载上次搜索保存的课程数据（离线，用于未开放期查看）">📂 上次数据</button>
-        <!-- 「取消查看」：**只在「正在看落盘数据」时出现**（renderSnapExitBtn() 控制）。
-             语义不是「收起一条提示」，而是真的退出离线查看状态 ——
-             点了之后「搜索课程」恢复成还没搜过的样子（列表/关键词/结果标题全清空）。 -->
-        <button class="tiny" id="btnSnapExit" style="display:none"
-                title="退出「查看落盘数据」，并清空下面的课程列表">✕ 取消查看</button>
-        <!-- 「刷新」：常驻，**只刷新「搜索课程」这一张卡**
-             （课程类别 / 课程列表 / 教学班；不碰「已选课程」，那边有自己的刷新按钮）。
-             ⭐ 关键语义（2026-10-12 用户要求）：**只要刷新到实时教学班数据，
-                「搜索课程」就自动退出「查看落盘数据」，回到正常使用状态。** -->
-        <button class="tiny" id="btnCoursesRefresh"
-                title="刷新「搜索课程」：重新向教务确认开放状态，并同步刷新课程类别 / 课程 / 教学班">🔄 刷新</button>
-      </header>
-      <div class="body">
-        <div class="row">
-          <select id="tabSel" style="min-width:190px" title="课程类别（每个类别的选课上下文不同，必须选对）">
-            <option value="">— 请先建立会话 —</option>
-          </select>
-          <input type="text" id="kw" class="grow" placeholder="课程名 / 课程号 / 教师，留空列出该类全部">
-          <button class="primary" id="btnSearch">搜索</button>
-        </div>
-        <div class="note" id="tabHint" style="margin-top:10px;display:none"></div>
-      </div>
-      <div class="body tight">
-        <div class="note info" id="courseHint" style="margin-bottom:8px;display:none"></div>
-        <!-- 「快照类别」条：落盘课程按课程类别分了桶，这里让用户**在离线状态下
-             切换看哪一类**。未开放期上面那个「课程类别」下拉是空的（拿不到 Tab），
-             没有这条就永远只能看最近搜过的那一类（2026-10-12 用户报的 bug）。
-             由 renderSnapCats() 控制显隐，只在「正在看落盘数据」时出现。 -->
-        <div class="snapcats" id="snapCats" style="display:none"></div>
-        <div class="list" id="courseList">
-          <div class="empty">输入关键词后点击「搜索」</div>
+  <div class="shell-body">
+    <aside class="sidebar" id="sidebar">
+      <nav class="nav" aria-label="主导航">
+        <button type="button" class="nav-item active" data-page="courses" title="课程查询"><span class="ni-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="6.5"/><path d="M20.2 20.2l-3.9-3.9"/></svg></span><span class="ni-label">课程查询</span></button>
+        <button type="button" class="nav-item" data-page="plan" title="抢课清单"><span class="ni-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M8.5 6.5h12"/><path d="M8.5 12h12"/><path d="M8.5 17.5h12"/><path d="M4 6.5h.01"/><path d="M4 12h.01"/><path d="M4 17.5h.01"/></svg></span><span class="ni-label">抢课清单</span><span class="ni-badge" id="navPlanBadge" style="display:none">0</span></button>
+        <button type="button" class="nav-item" data-page="wait" title="蹲课"><span class="ni-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M7 3h10"/><path d="M7 21h10"/><path d="M7.5 3c0 4 4.5 5 4.5 9s-4.5 5-4.5 9"/><path d="M16.5 3c0 4-4.5 5-4.5 9s4.5 5 4.5 9"/></svg></span><span class="ni-label">蹲课</span><span class="ni-badge" id="navWaitBadge" style="display:none">0</span></button>
+        <button type="button" class="nav-item" data-page="selected" title="已选课程"><span class="ni-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M8.3 12.2l2.5 2.5 4.9-5.2"/></svg></span><span class="ni-label">已选课程</span></button>
+        <button type="button" class="nav-item" data-page="academic" title="学业情况"><span class="ni-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9l9-4 9 4-9 4-9-4z"/><path d="M7 11.2V15c0 1.6 2.4 2.6 5 2.6s5-1 5-2.6v-3.8"/><path d="M21 9v4.2"/></svg></span><span class="ni-label">学业情况</span></button>
+        <button type="button" class="nav-item" data-page="net" title="校园网"><span class="ni-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8.6a13 13 0 0 1 18 0"/><path d="M6.4 12a8.6 8.6 0 0 1 11.2 0"/><path d="M9.8 15.4a4 4 0 0 1 4.4 0"/><circle cx="12" cy="19" r="0.9" fill="currentColor" stroke="none"/></svg></span><span class="ni-label">校园网</span></button>
+      </nav>
+      <div class="sidebar-foot">
+        <div class="sf-user" id="sfUser">
+          <div class="sf-avatar" id="sfAvatar" aria-hidden="true">—</div>
+          <span class="sf-brand">南苑抢课助手</span>
+          <button class="sf-logout" id="btnDrop" title="退出登录" style="display:none">退出</button>
         </div>
       </div>
-    </section>
+    </aside>
 
-    <!-- 第 4 步：抢课清单 + 蹲课（横跨全局一行，五五并排）
-         ⭐ 2026-10-01 用户要求：抢课清单右侧做「蹲课」功能，两者**以全局宽度**五五开。
-             用一个 .subcols 容器横跨整行（grid-column: 1 / -1），
-             内部两张卡横排、各占全局的一半。 -->
-    <div class="subcols">
+    <main class="content" id="contentArea">
 
-    <!-- 抢课清单（左半）
-         ⚠️ 顺序有意义：先在上一步搜到课、加进清单，再在这里定怎么抢。 -->
-    <section class="card">
-      <header>
-        <span class="step">4</span>
-        <span>抢课清单</span>
-        <!-- 学分条：来自教务选课首页的「本学期选课要求」+ 本地清单汇总。
-             待加选学分 = 清单里所有课的学分之和（点 ↻ 可向教务取最新的已选学分） -->
-        <span class="creditbar" id="creditBar"></span>
-        <span class="spacer"></span>
-        <span class="muted" id="planCount">0 项</span>
-        <button class="tiny" id="btnClearPlan">清空</button>
-      </header>
-      <div class="body tight">
-        <!-- 「上次保存的数据」条：启动**不再自动恢复**清单，用户想用上次那份得自己点。
-             典型时机 = 查课期与抢课期之间那段「未开放期」：教务什么都查不到，
-             把上次存的数据拿出来正好看课。由 renderSnapshotBar() 控制显示。 -->
-        <div class="note" id="snapshotBar" style="display:none;margin:0 0 8px"></div>
-        <div class="list" id="planList">
-          <div class="empty">从左侧课程列表点击「+ 加入清单」</div>
-        </div>
+      <!-- 「实时进度」卡片：默认收在隐藏容器里，由 nav.js 在「抢课清单」/「蹲课」页底部动态挂载 -->
+      <div id="rtProgressHolder" hidden>
+        <section class="card" id="rtProgressCard">
+          <header>
+            <span>实时进度</span>
+            <span class="spacer"></span>
+            <span class="muted" id="progressText">等待开始</span>
+          </header>
+          <div class="body tight">
+            <div class="list" id="taskList">
+              <div class="empty">尚未启动抢课任务</div>
+            </div>
+          </div>
+          <div class="body">
+            <div class="log" id="log"></div>
+          </div>
+        </section>
       </div>
-      <div class="body">
-        <div class="row">
-          <label class="muted"><input type="checkbox" id="optStopFirst"> 抢到一门即停</label>
-          <!-- 派发方式：决定「下一个请求发给哪一项」。
-               串行 = 一项打到终态才轮到下一项（火力集中）；
-               轮流发送 = 每回合给每项发一发、不等上一发回来（治教务卡顿时的队头阻塞）。
-               ⚠️ 两种都是**单线程**（任何时刻最多一个在途请求），不是并发开关。 -->
-          <label class="muted" for="optRetryMode" style="margin-left:14px;white-space:nowrap">派发方式</label>
-          <select id="optRetryMode" title="教务卡顿时选「轮流发送」：每门课都能先提交一遍，不会被某一发卡住">
-            <option value="round_robin" selected>轮流发送（适用于抢课程数量多或者教务系统卡顿的时候）</option>
-            <option value="serial">串行（一项抢完再抢下一项，适用于抢非常想上的课）</option>
-          </select>
+
+      <!-- ============ 课程查询：筛选 + 搜索 ============ -->
+      <section class="page active" data-page="courses">
+        <div class="page-head">
+          <h2>课程查询</h2>
+          <p class="muted">先按条件筛选，再按关键词搜索课程并加入清单 / 蹲课</p>
         </div>
-        <div class="note" id="modeHint" style="margin-top:8px"></div>
+        <div class="page-grid courses">
 
-        <div class="row" style="margin-top:10px;flex-wrap:wrap;row-gap:8px">
-          <label class="muted" style="white-space:nowrap">开抢时刻</label>
+          <!-- 筛选课程
+               ⭐ 2026-10-01 用户要求：把教务选课页的「筛选」工具搬下来做成筛选器，
+                  另加一个「只看与已选时间冲突」。
+                   这些条件**全部由教务服务端执行**（课程列表接口不返回上课时间等字段），
+                   值由 JS 拼成查询参数（见 buildFilterQuery）。 -->
+          <section class="card">
+            <header>
+              <span>筛选课程</span>
+              <span class="spacer"></span>
+              <button class="tiny" id="btnFilterReset" title="清空所有筛选条件，恢复列出全部课程">重置</button>
+            </header>
+            <div class="body">
+              <div class="filter-grid">
+                <span class="flabel">上课星期</span>
+                <div class="chips" id="fSksj" data-filter="sksj"></div>
 
-          <!-- 目标日。三选一：
-                 · 立即开始 = **不定时**（就是原来「留空」那个语义，默认值）；
-                 · 今天 / 明天 = 定时，时刻由右边的拨轮决定。
-               ⚠️ 刻意**不用**「留空」来表达立即开始 —— 拨轮上永远有数字，
-                  靠"空值"表达会没法区分「拨到 00:00:00」和「不定时」。 -->
-          <div class="seg" id="segDay" role="group" aria-label="开抢日期">
-            <button type="button" data-day="now">立即开始</button>
-            <button type="button" data-day="0">今天</button>
-            <button type="button" data-day="1">明天</button>
+                <span class="flabel">上课节次</span>
+                <div class="chips" id="fSkjc" data-filter="skjc"></div>
+
+                <span class="flabel">学分</span>
+                <input type="text" class="fsel" id="fXf" data-filter="xf"
+                       placeholder="如 2（留空=不限）">
+
+                <span class="flabel">是否重修</span>
+                <select class="fsel" id="fCx" data-filter="cx">
+                  <option value="">不限</option>
+                  <option value="0">非重修</option>
+                  <option value="1">重修</option>
+                </select>
+
+                <span class="flabel">有无余量</span>
+                <select class="fsel" id="fYl" data-filter="yl">
+                  <option value="">不限</option>
+                  <option value="1">有余量</option>
+                  <option value="0">无余量</option>
+                </select>
+
+                <span class="flabel">只看时间冲突</span>
+                <select class="fsel" id="fSksjct" data-filter="sksjct"
+                        title="只看与「已选课程」上课时间冲突的课（我方新增，教务原生没开这个开关）">
+                  <option value="">不限</option>
+                  <option value="1">只看冲突</option>
+                  <option value="0">只看不冲突</option>
+                </select>
+              </div>
+              <div class="note info" id="filterHint" style="margin-top:10px;display:none"></div>
+            </div>
+          </section>
+
+          <!-- 搜索课程
+               ⭐ 2026-10-01 用户调整：把「搜索课程」和「搜索结果」合并成**一张卡**，
+                  搜索框放在结果列表上面。 -->
+          <section class="card">
+            <header>
+              <span>搜索课程</span>
+              <span id="courseResultTitle"></span>
+              <span class="spacer"></span>
+              <span class="muted" id="courseCount"></span>
+              <!-- 「上次搜到的课程」：落盘的搜索结果（按课程类别分桶）。 -->
+              <button class="tiny" id="btnCoursesSnap" style="display:none"
+                      title="加载上次搜索保存的课程数据（离线，用于未开放期查看）">📂 上次数据</button>
+              <button class="tiny" id="btnSnapExit" style="display:none"
+                      title="退出「查看落盘数据」，并清空下面的课程列表">✕ 取消查看</button>
+              <button class="tiny" id="btnCoursesRefresh"
+                      title="刷新「搜索课程」：重新向教务确认开放状态，并同步刷新课程类别 / 课程 / 教学班">刷新</button>
+            </header>
+            <div class="body">
+              <div class="row">
+                <div class="tabsel-wrap" id="tabSelWrap">
+                  <button type="button" id="tabSelTrigger" class="glass-select-trigger"
+                          aria-haspopup="listbox" aria-expanded="false"
+                          title="课程类别（每个类别的选课上下文不同，必须选对）">
+                    <span id="tabSelLabel">— 请先建立会话 —</span>
+                    <span class="gs-caret" aria-hidden="true">▾</span>
+                  </button>
+                  <div id="tabSelPanel" class="glass-select-panel" role="listbox" style="display:none"></div>
+                  <select id="tabSel" style="display:none" aria-hidden="true">
+                    <option value="">— 请先建立会话 —</option>
+                  </select>
+                </div>
+                <input type="text" id="kw" class="grow" placeholder="课程名 / 课程号 / 教师，留空列出该类全部">
+                <button class="primary" id="btnSearch">搜索</button>
+              </div>
+              <div class="note" id="tabHint" style="margin-top:10px;display:none"></div>
+            </div>
+            <div class="body tight">
+              <div class="note info" id="courseHint" style="margin-bottom:8px;display:none"></div>
+              <div class="snapcats" id="snapCats" style="display:none"></div>
+              <div class="list" id="courseList">
+                <div class="empty">输入关键词后点击「搜索」</div>
+              </div>
+            </div>
+          </section>
+
+        </div>
+      </section>
+
+      <!-- ============ 抢课清单 ============ -->
+      <section class="page" data-page="plan">
+        <div class="page-head">
+          <h2>抢课清单</h2>
+          <p class="muted">清单顺序即抢课顺序；设置开抢时刻与派发方式</p>
+        </div>
+        <div class="page-grid single">
+
+          <!-- 抢课清单
+               ⚠️ 顺序有意义：先在上一步搜到课、加进清单，再在这里定怎么抢。 -->
+          <section class="card">
+            <header>
+              <span>抢课清单</span>
+              <span class="creditbar" id="creditBar"></span>
+              <span class="spacer"></span>
+              <span class="muted" id="planCount">0 项</span>
+              <button class="tiny" id="btnClearPlan">清空</button>
+            </header>
+            <div class="body tight">
+              <div class="note" id="snapshotBar" style="display:none;margin:0 0 8px"></div>
+              <div class="list" id="planList">
+                <div class="empty">从「课程查询」的课程列表点击「+ 加入清单」</div>
+              </div>
+            </div>
+            <div class="body">
+              <div class="row">
+                <label class="muted"><input type="checkbox" id="optStopFirst"> 抢到一门即停</label>
+                <!-- 派发方式：决定「下一个请求发给哪一项」。 -->
+                <label class="muted" for="optRetryMode" style="margin-left:14px;white-space:nowrap">派发方式</label>
+                <div class="tabsel-wrap" id="retryModeWrap">
+                  <button type="button" id="retryModeTrigger" class="glass-select-trigger"
+                          aria-haspopup="listbox" aria-expanded="false"
+                          title="教务卡顿时选「轮流发送」：每门课都能先提交一遍，不会被某一发卡住">
+                    <span id="retryModeLabel">轮流发送（适用于抢课程数量多或者教务系统卡顿的时候）</span>
+                    <span class="gs-caret" aria-hidden="true">▾</span>
+                  </button>
+                  <div id="retryModePanel" class="glass-select-panel" role="listbox" style="display:none"></div>
+                  <select id="optRetryMode" style="display:none" aria-hidden="true" title="教务卡顿时选「轮流发送」：每门课都能先提交一遍，不会被某一发卡住">
+                    <option value="round_robin" selected>轮流发送（适用于抢课程数量多或者教务系统卡顿的时候）</option>
+                    <option value="serial">串行（一项抢完再抢下一项，适用于抢非常想上的课）</option>
+                  </select>
+                </div>
+              </div>
+              <div class="note" id="modeHint" style="margin-top:8px"></div>
+
+              <div class="row" style="margin-top:10px;flex-wrap:wrap;row-gap:8px">
+                <label class="muted" style="white-space:nowrap">开抢时刻</label>
+
+                <!-- 目标日：立即开始 / 今天 / 明天 -->
+                <div class="seg" id="segDay" role="group" aria-label="开抢日期">
+                  <button type="button" data-day="now">立即开始</button>
+                  <button type="button" data-day="0">今天</button>
+                  <button type="button" data-day="1">明天</button>
+                </div>
+
+                <!-- 时/分/秒拨轮：滚动吸附，鼠标滚轮 / 拖动 / 上下方向键都能拨。 -->
+                <div class="wheel" id="wheel" title="滚动拨动；也可以点一下再按 ↑ ↓ 键">
+                  <div class="wcol" id="wH" tabindex="0" aria-label="时"></div>
+                  <span class="wsep">:</span>
+                  <div class="wcol" id="wM" tabindex="0" aria-label="分"></div>
+                  <span class="wsep">:</span>
+                  <div class="wcol" id="wS" tabindex="0" aria-label="秒"></div>
+                </div>
+
+                <button class="tiny" id="btnClock" title="打登录页采样，零副作用、零配额消耗">校准时钟</button>
+              </div>
+
+              <!-- ⚠️ 这个隐藏字段是**真正提交给后端的值**（`planBody` 读它）。 -->
+              <input type="hidden" id="startAt">
+
+              <div class="note" id="startEcho" style="margin-top:8px;display:none"></div>
+              <div class="note" id="schedHint" style="margin-top:8px;display:none"></div>
+
+              <div class="row" style="margin-top:10px">
+                <button class="primary" id="btnStart">开始抢课</button>
+                <button class="danger" id="btnStop" disabled>停止</button>
+              </div>
+            </div>
+          </section>
+
+        </div>
+      </section>
+
+      <!-- ============ 蹲课 ============ -->
+      <section class="page" data-page="wait">
+        <div class="page-head">
+          <h2>蹲课</h2>
+          <p class="muted">蹲「已满」课的退课名额；按时间区间、轮流发送申请</p>
+        </div>
+        <div class="page-grid single">
+
+          <!-- 蹲课
+               ⭐ 2026-10-01 实现完整功能：蹲课 = 蹲「已满」课的退课名额。 -->
+          <section class="card">
+            <header>
+              <span>蹲课</span>
+              <span class="spacer"></span>
+              <span class="muted" id="waitCount">0 项</span>
+              <button class="tiny" id="btnClearWait">清空</button>
+            </header>
+            <div class="body tight">
+              <div class="list" id="waitList">
+                <div class="empty">在搜索结果的课程里点「+ 蹲」加入要蹲名额的课</div>
+              </div>
+            </div>
+            <div class="body">
+              <div class="row" style="margin-top:4px;flex-wrap:wrap;row-gap:8px">
+                <label class="muted" style="white-space:nowrap">请求间隔</label>
+                <div class="seg" id="waitIntervalSeg" role="group" aria-label="蹲课请求间隔">
+                  <button type="button" data-ms="1000">1s</button>
+                  <button type="button" data-ms="800">0.8s</button>
+                </div>
+              </div>
+
+              <!-- 开始时刻：今天/明天 + 时:分:秒 -->
+              <div class="row" style="margin-top:10px;flex-wrap:wrap;row-gap:8px">
+                <label class="muted" style="white-space:nowrap">开始</label>
+                <div class="seg" id="waitStartSeg" role="group" aria-label="蹲课开始日期">
+                  <button type="button" data-day="now">立即</button>
+                  <button type="button" data-day="0">今天</button>
+                  <button type="button" data-day="1">明天</button>
+                </div>
+                <div class="wheel" id="waitStartWheel" title="蹲课开始时刻">
+                  <div class="wcol" id="waitSH" tabindex="0" aria-label="开始时"></div>
+                  <span class="wsep">:</span>
+                  <div class="wcol" id="waitSM" tabindex="0" aria-label="开始分"></div>
+                  <span class="wsep">:</span>
+                  <div class="wcol" id="waitSS" tabindex="0" aria-label="开始秒"></div>
+                </div>
+              </div>
+
+              <!-- 结束时刻：今天/明天 + 时:分:秒（蹲课按时间，结束必填） -->
+              <div class="row" style="margin-top:8px;flex-wrap:wrap;row-gap:8px">
+                <label class="muted" style="white-space:nowrap">结束</label>
+                <div class="seg" id="waitEndSeg" role="group" aria-label="蹲课结束日期">
+                  <button type="button" data-day="0">今天</button>
+                  <button type="button" data-day="1">明天</button>
+                </div>
+                <div class="wheel" title="蹲课结束时刻">
+                  <div class="wcol" id="waitEH" tabindex="0" aria-label="结束时"></div>
+                  <span class="wsep">:</span>
+                  <div class="wcol" id="waitEM" tabindex="0" aria-label="结束分"></div>
+                  <span class="wsep">:</span>
+                  <div class="wcol" id="waitES" tabindex="0" aria-label="结束秒"></div>
+                </div>
+              </div>
+
+              <div class="note" id="waitEcho" style="margin-top:8px;display:none"></div>
+
+              <div class="row" style="margin-top:10px">
+                <button class="primary" id="btnStartWait">开始蹲课</button>
+                <button class="danger" id="btnStopWait" disabled>停止</button>
+              </div>
+            </div>
+          </section>
+
+        </div>
+      </section>
+
+      <!-- ============ 已选课程 ============ -->
+      <section class="page" data-page="selected">
+        <div class="page-head">
+          <h2>已抢 / 已选课程</h2>
+          <p class="muted">教师、上课时间、教学地点；按教务资格决定能否退课</p>
+        </div>
+        <div class="page-grid single">
+
+          <section class="card">
+            <header>
+              <span>已抢 / 已选课程</span>
+              <span class="spacer"></span>
+              <span class="muted" id="selCount">未加载</span>
+              <button class="tiny" id="btnReloadSel" title="重新向教务拉取一次已选课程（不会在轮询里自动调用）">刷新</button>
+            </header>
+            <div class="body tight">
+              <div class="list tall" id="selList">
+                <div class="empty">建立会话后会读取一次；之后只在你点「刷新」时才重新拉取</div>
+              </div>
+            </div>
+            <div class="body">
+              <div class="note" id="selHint">
+                已选信息只在<strong>建立会话时</strong>与<strong>点「刷新」时</strong>各拉一次，
+                不会进轮询 —— 抢课期间不占带宽、不拖慢提交。<br>
+                <strong>退课按钮完全跟着教务走</strong>：教务已选列表给这门课显示「退课」，这里才有「退课」按钮；
+                教务显示蓝色的「已选」，这里就只有蓝字、<strong>不提供退课</strong>。
+              </div>
+            </div>
+          </section>
+
+        </div>
+      </section>
+
+      <!-- ============ 学业情况 ============ -->
+      <section class="page" data-page="academic">
+        <div class="page-head">
+          <h2>学业情况</h2>
+          <p class="muted">各课程性质学分对照</p>
+        </div>
+        <div class="page-grid single">
+
+          <!-- 学生学业情况统计：从教务「学生学业情况统计查询」拉取 -->
+          <section class="card" id="academicCard">
+            <header>
+              <span>学业情况</span>
+              <span class="spacer"></span>
+              <button class="tiny" id="btnAcademic" title="重新向教务拉取一次学业情况统计">刷新</button>
+            </header>
+            <div class="body tight">
+              <div id="academic" class="academic-wrap"><div class="empty">尚未加载学业情况统计</div></div>
+            </div>
+          </section>
+
+          <!-- 学分统计：三部分各自成卡片（按学期 / 按课程性质 / 学分矩阵） -->
+        <div class="credit-sec">
+            <div class="credit-bar">
+              <span class="credit-bar-title">学分统计（选课名单）</span>
+              <span class="muted" id="rosterStatMeta" style="font-size:12px"></span>
+              <span class="spacer"></span>
+              <button class="tiny" id="btnRosterStats" title="向教务重新拉取选课名单并统计学分">刷新</button>
+            </div>
+            <div id="rosterStats" class="credit-cards">
+              <div class="empty">尚未统计（点击右上角「刷新」向教务取数）</div>
+            </div>
           </div>
 
-          <!-- 时/分/秒拨轮：滚动吸附，鼠标滚轮 / 拖动 / 上下方向键都能拨。
-               分钟和秒都是 0-59 全量 —— 精确到秒，不做步进限制。 -->
-          <div class="wheel" id="wheel" title="滚动拨动；也可以点一下再按 ↑ ↓ 键">
-            <div class="wcol" id="wH" tabindex="0" aria-label="时"></div>
-            <span class="wsep">:</span>
-            <div class="wcol" id="wM" tabindex="0" aria-label="分"></div>
-            <span class="wsep">:</span>
-            <div class="wcol" id="wS" tabindex="0" aria-label="秒"></div>
-          </div>
-
-          <button class="tiny" id="btnClock" title="打登录页采样，零副作用、零配额消耗">校准时钟</button>
         </div>
+      </section>
 
-        <!-- ⚠️ 这个隐藏字段是**真正提交给后端的值**（`planBody` 读它）。
-             它由 JS 跟着拨轮实时同步，用户看不到也不用改；
-             留成 input 是为了「界面上显示的时刻」和「提交的时刻」永远是同一个字符串，
-             不会出现一份界面显示、另一份偷偷发出去的情况。 -->
-        <input type="hidden" id="startAt">
-
-        <!-- 拨轮的即时回显（还没开抢时的预览 / 过去时刻的告警）。
-             ⚠️ 和下面那个 #schedHint 是**两个**元素，别合并：
-                `tickCountdown()` 每 200ms 刷一次 #schedHint，清单为空时还会把它
-                display:none —— 拿它显示预览的话会被 200ms 一次地抹掉。 -->
-        <div class="note" id="startEcho" style="margin-top:8px;display:none"></div>
-        <div class="note" id="schedHint" style="margin-top:8px;display:none"></div>
-
-        <div class="row" style="margin-top:10px">
-          <button class="primary" id="btnStart">开始抢课</button>
-          <button class="danger" id="btnStop" disabled>停止</button>
+      <!-- ============ 校园网 ============ -->
+      <section class="page" data-page="net">
+        <div class="page-head">
+          <h2>校园网</h2>
+          <p class="muted">保存校园网账号、开机自启与手动认证；与抢课功能互不联系</p>
         </div>
-      </div>
-    </section>
+        <div class="page-grid single">
+          <!-- 面板内嵌在本页：已登录时作为普通卡片显示；预登录入口仍可把它当模态弹出 -->
+          <dialog id="netDialog" class="net-dialog">
+            <div class="net-head">
+              <h2>校园网自动登录</h2>
+              <button type="button" class="tiny" id="netClose">关闭</button>
+            </div>
+            <div class="net-body">
+      <p class="note">
+                保存一次学号密码后，开机时会先连上校园 WiFi（NFU）再自动认证门户；
+                它与抢课功能互不联系，也不修改抢课设置。
+              </p>
+              <div id="netDisabled" class="net-alert" style="display:none"></div>
 
-    <!-- 蹲课（右半，与抢课清单五五并排）
-         ⭐ 2026-10-01 实现完整功能：蹲课 = 蹲「已满」课的退课名额。
-            · 采用抢课清单的「轮流发送」派发方式（round_robin）；
-            · 每条申请请求间隔 1s / 0.8s 两档，用户自选；
-            · 按时间不按次数：用户选开始 / 结束时刻（沿用拨轮）。 -->
-    <section class="card">
-      <header>
-        <span class="step">5</span>
-        <span>蹲课</span>
-        <span class="spacer"></span>
-        <span class="muted" id="waitCount">0 项</span>
-        <button class="tiny" id="btnClearWait">清空</button>
-      </header>
-      <div class="body tight">
-        <div class="list" id="waitList">
-          <div class="empty">在搜索结果的课程里点「+ 蹲」加入要蹲名额的课</div>
+              <label class="login-field">
+                <span>学号</span>
+                <input type="text" id="netUser" autocomplete="username" placeholder="校园网登录学号">
+              </label>
+              <label class="login-field">
+                <span>密码</span>
+                <input type="password" id="netPass" autocomplete="new-password" placeholder="留空表示不修改已保存的密码">
+              </label>
+
+              <label class="net-check">
+                <input type="checkbox" id="netAutostart">
+                <span>开机时自动连接校园网并登录（会先切到 NFU）</span>
+              </label>
+            </div>
+            <div class="net-foot">
+              <div id="netMsg" class="net-status"></div>
+              <div class="net-actions">
+                <button type="button" class="primary" id="netSave">保存</button>
+                <button type="button" class="tiny" id="netTest">立即测试一次</button>
+              </div>
+              <div id="netLast" class="net-status muted"></div>
+            </div>
+          </dialog>
         </div>
-      </div>
-      <div class="body">
-        <div class="row" style="margin-top:4px;flex-wrap:wrap;row-gap:8px">
-          <label class="muted" style="white-space:nowrap">请求间隔</label>
-          <!-- 两条申请请求的最小间隔。两档：1s（稳）/ 0.8s（激进）。 -->
-          <div class="seg" id="waitIntervalSeg" role="group" aria-label="蹲课请求间隔">
-            <button type="button" data-ms="1000">1s</button>
-            <button type="button" data-ms="800">0.8s</button>
-          </div>
-        </div>
+      </section>
 
-        <!-- 开始时刻：今天/明天 + 时:分:秒 -->
-        <div class="row" style="margin-top:10px;flex-wrap:wrap;row-gap:8px">
-          <label class="muted" style="white-space:nowrap">开始</label>
-          <div class="seg" id="waitStartSeg" role="group" aria-label="蹲课开始日期">
-            <button type="button" data-day="now">立即</button>
-            <button type="button" data-day="0">今天</button>
-            <button type="button" data-day="1">明天</button>
-          </div>
-          <div class="wheel" id="waitStartWheel" title="蹲课开始时刻">
-            <div class="wcol" id="waitSH" tabindex="0" aria-label="开始时"></div>
-            <span class="wsep">:</span>
-            <div class="wcol" id="waitSM" tabindex="0" aria-label="开始分"></div>
-            <span class="wsep">:</span>
-            <div class="wcol" id="waitSS" tabindex="0" aria-label="开始秒"></div>
-          </div>
-        </div>
-
-        <!-- 结束时刻：今天/明天 + 时:分:秒（蹲课按时间，结束必填） -->
-        <div class="row" style="margin-top:8px;flex-wrap:wrap;row-gap:8px">
-          <label class="muted" style="white-space:nowrap">结束</label>
-          <div class="seg" id="waitEndSeg" role="group" aria-label="蹲课结束日期">
-            <button type="button" data-day="0">今天</button>
-            <button type="button" data-day="1">明天</button>
-          </div>
-          <div class="wheel" id="waitEndWheel" title="蹲课结束时刻">
-            <div class="wcol" id="waitEH" tabindex="0" aria-label="结束时"></div>
-            <span class="wsep">:</span>
-            <div class="wcol" id="waitEM" tabindex="0" aria-label="结束分"></div>
-            <span class="wsep">:</span>
-            <div class="wcol" id="waitES" tabindex="0" aria-label="结束秒"></div>
-          </div>
-        </div>
-
-        <div class="note" id="waitEcho" style="margin-top:8px;display:none"></div>
-
-        <div class="row" style="margin-top:10px">
-          <button class="primary" id="btnStartWait">开始蹲课</button>
-          <button class="danger" id="btnStopWait" disabled>停止</button>
-        </div>
-      </div>
-    </section>
-
-    </div>
-
+    </main>
   </div>
 
-  <!-- 已抢 / 已选课程明细：教师/职称、上课时间、教学地点、自选否 -->
-  <section class="card">
-    <header>
-      <span>已抢 / 已选课程</span>      <span class="spacer"></span>
-      <span class="muted" id="selCount">未加载</span>
-      <button class="tiny" id="btnReloadSel" title="重新向教务拉取一次已选课程（不会在轮询里自动调用）">刷新</button>
-    </header>
-    <div class="body tight">
-      <div class="list tall" id="selList">
-        <div class="empty">建立会话后会读取一次；之后只在你点「刷新」时才重新拉取</div>
-      </div>
+  <!-- 右侧抽屉式课表：收起时仅留右缘箭头 -->
+  <div class="tt-drawer" id="ttDrawer">
+    <button type="button" class="tt-handle" id="ttDrawerToggle" title="展开 / 收起课表" aria-label="展开 / 收起课表">‹</button>
+    <div class="tt-drawer-panel">
+      <section class="card tt-card">
+        <header class="tt-card-head">
+          <div class="tt-head-title">
+            <h3>课程表</h3>
+            <span class="tt-sum" id="ttHint"></span>
+          </div>
+          <div class="tt-head-tools">
+            <div class="tt-toggles" id="ttToggles">
+              <button type="button" class="tt-tg on" data-kind="won"><i class="sw won"></i>已抢</button>
+              <button type="button" class="tt-tg on" data-kind="selected"><i class="sw sel"></i>已选</button>
+              <button type="button" class="tt-tg on" data-kind="pending"><i class="sw pend"></i>待选</button>
+              <button type="button" class="tt-tg" data-kind="conflict" title="只看有冲突的课"><i class="sw conflict"></i>冲突</button>
+            </div>
+          </div>
+        </header>
+        <div class="tt-toolbar">
+          <label class="tt-tb-lb" for="weekFilter">周次</label>
+          <select id="weekFilter" class="tt-week-select" title="只看某一周的课；「全部」则把所有周次的课都画上">
+            <option value="0">全部</option>
+          </select>
+        </div>
+        <div class="body tight">
+          <div id="timetable" class="tt-wrap"><div class="empty">建立会话后自动读取已选课程</div></div>
+        </div>
+      </section>
     </div>
-    <div class="body">
-      <div class="note" id="selHint">
-        已选信息只在<strong>建立会话时</strong>与<strong>点「刷新」时</strong>各拉一次，
-        不会进轮询 —— 抢课期间不占带宽、不拖慢提交。<br>
-        <strong>退课按钮完全跟着教务走</strong>：教务已选列表给这门课显示「退课」，这里才有「退课」按钮；
-        教务显示蓝色的「已选」，这里就只有蓝字、<strong>不提供退课</strong>。
-        真要退课时，后端还会拿教务刚给的数据再核一次资格，通不过就一个请求都不发。
-      </div>
-    </div>
-  </section>
-
-  <!-- 进度 -->
-  <section class="card">
-    <header>
-      <span>实时进度</span>
-      <span class="spacer"></span>
-      <span class="muted" id="progressText">等待开始</span>
-    </header>
-    <div class="body tight">
-      <div class="list" id="taskList">
-        <div class="empty">尚未启动抢课任务</div>
-      </div>
-    </div>
-    <div class="body">
-      <div class="log" id="log"></div>
-    </div>
-  </section>
-
-  <!-- ⭐ 页脚：系统版本 + 免责声明（内容由 app.js::fillVersionFooter() 注入，改版本号只改一处） -->
-  <div class="site-footer" data-footer></div>
+  </div>
 
 </div>
 
-<script src="/static/app.js"></script>
+<!-- 校园网面板（#netDialog）已内嵌在「校园网」页中；预登录入口会把同一面板临时移到 body 以模态弹出。 -->
+
+<script src="/static/app.js?v=clean2"></script>
+<script src="/static/nav.js?v=clean3"></script>
+<script src="/static/glass.js?v=clean1"></script>
 </body>
 </html>

@@ -1,0 +1,593 @@
+/* ==========================================================================
+   南苑抢课助手 · 新版外壳（可伸缩侧边导航 + 顶部工具栏 + 内容卡片网格）
+   ------------------------------------------------------------------------
+   只负责「架子 + 皮肤」；卡片内部的组件样式仍全部由 style.css 提供，
+   这里不改动任何组件类，避免影响 app.js 动态生成的标记（课表 / 列表 / 拨轮…）。
+   加载顺序：style.css → shell.css（本文件，覆盖少量布局类）。
+   ========================================================================== */
+
+:root {
+  /* 与重画稿一致的品牌色 / 深色侧栏 */
+  --accent: #2f6bff;
+  --accent-weak: #eaf1ff;
+  --accent-tint: #dbe7fd;
+  --radius: 12px;
+
+  --sidebar-bg: #1f2733;
+  --sidebar-ink: #c3cddb;
+  --sidebar-hover: rgba(255, 255, 255, .07);
+  --shell-bg: #eceff4;
+  --topbar-h: 58px;
+}
+
+html, body { height: 100%; }
+
+/* ---------- 外壳 ---------- */
+
+.app-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  overflow: hidden;
+  background: var(--shell-bg);
+}
+
+/* 顶部工具栏（原 .topbar：改为固定高度、相对定位，不再 sticky） */
+.app-shell .topbar {
+  position: relative;
+  top: auto;
+  flex: none;
+  min-height: var(--topbar-h);
+  padding: 10px 18px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+  gap: 12px;
+  z-index: 10;
+  flex-wrap: nowrap;
+}
+.app-shell .topbar h1 { font-size: 16px; white-space: nowrap; }
+.app-shell .topbar .sub {
+  flex: none;
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.icon-btn {
+  flex: none;
+  width: 34px;
+  height: 34px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text-2);
+  border-radius: 9px;
+  font-size: 16px;
+  cursor: pointer;
+  line-height: 1;
+  padding: 0;
+  transition: background .15s, color .15s, border-color .15s;
+}
+.app-shell .icon-btn:hover { background: var(--accent-weak); color: var(--accent); border-color: var(--accent-tint); }
+
+/* 主体：侧栏 + 内容 */
+.shell-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+}
+
+/* ---------- 侧边导航 ---------- */
+
+.sidebar {
+  flex: none;
+  width: 214px;
+  background: var(--sidebar-bg);
+  color: var(--sidebar-ink);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  transition: width .18s ease;
+}
+.nav {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 14px 10px;
+}
+/* #sidebar 前缀是为了压过 style.css 里 button / button:hover 的通用样式 */
+#sidebar .nav-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 10px 12px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 14px;
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background .14s, color .14s;
+}
+#sidebar .nav-item:hover { background: var(--sidebar-hover); color: #fff; }
+#sidebar .nav-item.active { background: var(--accent); color: #fff; box-shadow: 0 6px 16px rgba(47, 107, 255, .35); }
+#sidebar .nav-item.active:hover { background: var(--accent); color: #fff; }
+.ni-ico { flex: none; width: 20px; height: 20px; display: flex; align-items: center; justify-content: center; line-height: 1; }
+.ni-ico svg { width: 19px; height: 19px; display: block; }
+.ni-label { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; }
+.ni-badge {
+  flex: none;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--red);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.nav-item.active .ni-badge { background: rgba(255, 255, 255, .28); }
+
+.sidebar-foot {
+  flex: none;
+  padding: 12px;
+  border-top: 1px solid rgba(255, 255, 255, .08);
+  overflow: hidden;
+}
+.sf-user {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px;
+  border-radius: 12px;
+  transition: background .14s ease;
+}
+.sf-user:hover { background: var(--sidebar-hover); }
+/* 头像：侧边栏最底部的用户名圆形徽标，里面显示「姓」 */
+.sf-avatar {
+  flex: none;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 15px;
+  font-weight: 700;
+  color: #fff;
+  background: linear-gradient(135deg, #4f8bff, #2f6feb);
+  box-shadow: 0 4px 12px rgba(47, 107, 255, .40), inset 0 1px 0 rgba(255, 255, 255, .35);
+  user-select: none;
+}
+/* 头像旁的品牌字：只显示产品名，不展示学生全名 */
+.sf-brand {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12px;
+  color: #5b6678;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* 退出登录：展开时常驻显示（未登录时 app.js 写行内 display:none 隐藏） */
+.sf-logout {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 9px;
+  border-radius: 8px;
+  border: 1px solid rgba(229, 72, 77, .35);
+  background: rgba(229, 72, 77, .10);
+  color: #d9363e;
+  font-size: 11px;
+  line-height: 1.2;
+  cursor: pointer;
+  transition: opacity .15s ease, visibility .15s ease;
+  white-space: nowrap;
+}
+
+/* 折叠态：只剩图标 */
+.app-shell.collapsed .sidebar { width: 64px; }
+.app-shell.collapsed .ni-label,
+.app-shell.collapsed .ni-badge { display: none !important; }
+.app-shell.collapsed .nav-item { justify-content: center; padding: 10px; gap: 0; }
+.app-shell.collapsed .sidebar-foot { padding: 10px 8px; }
+.app-shell.collapsed .sf-user { position: relative; width: 44px; height: 44px; margin: 0 auto; padding: 0; justify-content: center; }
+.app-shell.collapsed .sf-brand { display: none; }
+.app-shell.collapsed .sf-avatar { width: 34px; height: 34px; }
+/* 折叠态：退出按钮改成与头像同款的圆，鼠标移到头像上才浮现 */
+.app-shell.collapsed .sf-logout {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: 34px;
+  height: 34px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border-radius: 50%;
+  border: 0;
+  font-size: 0;
+  color: #fff;
+  background: linear-gradient(135deg, #ff7a7f, #e5484d);
+  box-shadow: 0 4px 12px rgba(229, 72, 77, .40), inset 0 1px 0 rgba(255, 255, 255, .30);
+  opacity: 0;
+  visibility: hidden;
+}
+.app-shell.collapsed .sf-logout::after { content: '退'; font-size: 12px; font-weight: 700; }
+.app-shell.collapsed .sf-user:hover .sf-logout { opacity: 1; visibility: visible; }
+.app-shell.collapsed .sf-user:hover .sf-avatar { opacity: 0; }
+
+/* ---------- 内容区 ---------- */
+
+.content {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 22px 26px 40px;
+  background: var(--shell-bg);
+}
+
+.page { display: none; width: 100%; max-width: clamp(1120px, 92vw, 1760px); margin: 0 auto; }
+.page.active { display: block; }
+
+/* 适合单列展示的表单类页面收窄一些，读起来不散；
+   但用 vw 随窗口放大，避免 1600×900 这类分辨率下两侧留白过大。 */
+.page[data-page="plan"],
+.page[data-page="wait"],
+.page[data-page="selected"],
+.page[data-page="academic"],
+.page[data-page="net"] { max-width: clamp(920px, 84vw, 1560px); }
+
+.page-head { margin: 0 0 18px; }
+.page-head h2 { margin: 0; font-size: 20px; font-weight: 700; letter-spacing: .2px; }
+.page-head p { margin: 3px 0 0; font-size: 13px; }
+
+.page-grid { display: grid; gap: 18px; align-items: start; }
+.page-grid.courses { grid-template-columns: clamp(320px, 23vw, 420px) minmax(0, 1fr); }
+.page-grid.single { grid-template-columns: minmax(0, 1fr); }
+.page-grid > .card { min-width: 0; }
+
+/* 学业情况卡：数据为空时 app.js 会把它 display:none，导致整页空白。
+   这里强制常显——空数据时卡片内自带「暂无学业情况数据」占位，比白屏友好。 */
+#academicCard { display: block !important; }
+
+/* 每页底部页脚：随内容滚动，不固定 */
+.page-footer { margin-top: 22px; padding-top: 12px; border-top: 1px solid var(--border); text-align: center; }
+.page-footer .site-footer { margin: 0; font-size: 11px; line-height: 1.6; }
+.page-footer .site-footer .sf-disc { margin-top: 2px; font-size: 10px; }
+
+/* 「抢课清单 / 蹲课」页里，实时进度卡片与上方卡片之间加大间距 */
+.page[data-page="plan"] #rtProgressCard,
+.page[data-page="wait"] #rtProgressCard { margin-top: 36px; }
+
+/* ---------- 滚动条（轻量） ---------- */
+.content::-webkit-scrollbar,
+.nav::-webkit-scrollbar { width: 10px; height: 10px; }
+.content::-webkit-scrollbar-thumb,
+.nav::-webkit-scrollbar-thumb { background: rgba(120, 132, 150, .35); border-radius: 999px; border: 2px solid transparent; background-clip: padding-box; }
+.content::-webkit-scrollbar-thumb:hover { background: rgba(120, 132, 150, .55); background-clip: padding-box; }
+
+/* ---------- 响应式 ---------- */
+@media (max-width: 900px) {
+  .page-grid.courses { grid-template-columns: minmax(0, 1fr); }
+  .content { padding: 16px 14px 32px; }
+  .app-shell .topbar { padding: 8px 12px; }
+}
+
+/* ---------- 校园网面板内嵌为普通卡片（侧栏「校园网」页内） ---------- */
+.page[data-page="net"] .net-dialog {
+  position: static;
+  inset: auto;
+  margin: 0;
+  width: 100%;
+  max-height: none;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--panel);
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+}
+.page[data-page="net"] .net-dialog:not([open]) { display: none; }
+.page[data-page="net"] .net-dialog .net-head #netClose { display: none; }
+.page[data-page="net"] .net-dialog .net-body { overflow: visible; }
+
+/* ============================================================
+   顶部固定栏 v1 方案
+   左：折叠按钮 + 品牌(标题/版本/校区)
+   中：学期/选课时间「上下文块」（两行，长文本不再被截断成丑样）
+   右：分隔线 + 状态组(登录/开放/空闲) + 分隔线 + 时钟 + 退出登录
+   ============================================================ */
+.app-shell .topbar {
+  padding: 0 16px;
+  min-height: 56px;
+  gap: 14px;
+  align-items: center;
+  background: linear-gradient(180deg, #ffffff, #fbfcfe);
+  border-bottom: 1px solid var(--border);
+  box-shadow: 0 1px 0 rgba(16, 24, 40, .04), 0 2px 10px rgba(16, 24, 40, .05);
+}
+/* 品牌区：标题与校区名并排 */
+.tb-brand { display: flex; align-items: baseline; gap: 9px; flex: none; min-width: 0; }
+.tb-brand h1 { font-size: 16px; font-weight: 700; letter-spacing: .2px; white-space: nowrap; }
+.tb-brand .sub {
+  font-size: 12px; color: var(--text-3); white-space: nowrap;
+  max-width: 160px; overflow: hidden; text-overflow: ellipsis;
+}
+/* 学期 / 选课时间 上下文块：直接居中在固定栏正中，无底色/边框 */
+#pillSemester {
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 1px; min-width: 0; max-width: 460px;
+  padding: 0; border: none; border-radius: 0; background: transparent; text-align: center;
+}
+#pillSemester .tb-ctx-main {
+  font-size: 12.5px; font-weight: 600; color: var(--accent);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 460px;
+}
+#pillSemester .tb-ctx-main.muted { color: var(--text-3); font-weight: 500; }
+#pillSemester .tb-ctx-sub {
+  font-size: 11px; color: var(--text-3); white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; max-width: 460px; font-variant-numeric: tabular-nums;
+}
+/* 窄屏：上下文块第二行(时间)隐藏，保证单行不溢出 */
+@media (max-width: 1180px) {
+  #pillSemester .tb-ctx-sub { display: none; }
+}
+
+/* ============================================================
+   右侧抽屉式课表
+   收起：面板移出视口，右缘只露一枚「‹」箭头
+   展开：面板滑入，箭头变「›」
+   ============================================================ */
+.tt-drawer {
+  position: fixed;
+  top: var(--topbar-h);
+  right: 0;
+  bottom: 0;
+  z-index: 40;
+  pointer-events: none;
+}
+.tt-drawer-panel {
+  pointer-events: auto;
+  position: relative;
+  height: 100%;
+  width: min(62vw, 900px);
+  max-width: calc(100vw - 64px);
+  background: var(--shell-bg);
+  border-left: 1px solid var(--border);
+  box-shadow: -10px 0 30px rgba(16, 24, 40, .14);
+  transform: translateX(100%);
+  transition: transform .3s ease;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 14px 16px;
+}
+.tt-drawer.open .tt-drawer-panel { transform: translateX(0); }
+/* 右缘把手（收起时露出的箭头） */
+.tt-handle {
+  pointer-events: auto;
+  position: absolute;
+  right: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 30px;
+  height: 70px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--border);
+  border-right: none;
+  border-radius: 10px 0 0 10px;
+  background: var(--panel);
+  color: var(--text-2);
+  box-shadow: -4px 0 12px rgba(16, 24, 40, .10);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0;
+  transition: right .3s ease, background .15s, color .15s;
+}
+.tt-handle:hover { background: var(--accent-weak); color: var(--accent); }
+.tt-drawer.open .tt-handle { right: min(62vw, 900px); }
+/* 抽屉里的课表卡片去掉自带边框，贴合面板 */
+.tt-drawer .tt-card { border: none; box-shadow: none; background: transparent; }
+.tt-drawer .tt-card > header { padding-left: 0; padding-right: 0; flex-wrap: wrap; }
+.tt-drawer .tt-card > header > span:first-child { white-space: nowrap; }
+.tt-drawer .tt-card > header > label,
+.tt-drawer .tt-card > header > select { white-space: nowrap; flex: none; }
+/* ==== 抽屉课表瘦身：只留「课程名 + 节次」，其余点开看 ==== */
+.tt-drawer .tt-wrap { overflow-x: hidden; }
+.tt-drawer .tt { min-width: 0; }
+.tt-drawer .tt th { padding: 5px 3px; font-size: 11.5px; }
+.tt-drawer .tt th.jie,
+.tt-drawer .tt td.jie { width: 44px; padding: 2px 1px; }
+.tt-drawer .tt td.jie .jie-t { font-size: 8px; letter-spacing: -.45px; }
+.tt-drawer .tt td { padding: 1px; }
+.tt-drawer .tt td.tt-cell > .slot-stack .slot { padding: 3px 4px; cursor: pointer;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; }
+.tt-drawer .slot .meta { text-align: center; }
+.tt-drawer .tt td.tt-cell > .slot-stack .slot:hover { filter: brightness(.96); }
+.tt-drawer .slot .nm { font-size: 11.5px; line-height: 1.2; white-space: normal; word-break: break-word; }
+.tt-drawer .slot .mt-jie { display: inline; font-size: 10px; }
+.tt-drawer .slot .mt-week,
+.tt-drawer .slot .mt-ad { display: none !important; }
+
+/* 抽屉课表：文字全部白色，块底用对应状态主色（保证白字可读） */
+.tt-drawer .slot,
+.tt-drawer .slot .nm,
+.tt-drawer .slot .mt { color: #fff; }
+.tt-drawer .slot .mt { opacity: .92; }
+.tt-drawer .slot { border-color: transparent; }
+.tt-drawer .slot.selected { background: var(--accent); border-color: var(--accent); }
+.tt-drawer .slot.won      { background: var(--green);  border-color: var(--green); }
+.tt-drawer .slot.pending  { background: var(--amber);  border-color: var(--amber); }
+.tt-drawer .slot.mutex    { background: var(--amber);  border-color: var(--amber); }
+.tt-drawer .slot.soft     { background: var(--amber);  border-color: var(--amber); }
+.tt-drawer .slot.hard     { background: var(--red);    border-color: var(--red); }
+
+/* 课程详情卡（白色风格，点课程弹出，可拖动、可多张同显） */
+.tt-detail { position: fixed; z-index: 60; width: 300px; max-height: 320px; overflow: hidden;
+  background: #ffffff; color: #1b2330; border: 1px solid #e9eef5; border-radius: 12px;
+  box-shadow: 0 16px 40px rgba(16,24,40,.18); font-size: 12.5px; line-height: 1.7;
+  display: flex; flex-direction: column; pointer-events: auto; }
+.tt-detail-head { display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 9px 12px; cursor: move; user-select: none; background: #f6f8fb;
+  border-bottom: 1px solid #eef2f7; border-radius: 12px 12px 0 0; }
+.tt-detail-title { font-weight: 700; font-size: 12.5px; color: #5c6879; letter-spacing: .2px; }
+.tt-detail-x { border: none; background: transparent; color: #96a2b3; font-size: 18px; line-height: 1;
+  cursor: pointer; padding: 0 5px; border-radius: 6px; }
+.tt-detail-x:hover { background: #e9eef5; color: #1b2330; }
+.tt-detail-body { padding: 12px 14px; overflow: auto; white-space: pre-line; color: #344054; }
+
+/* ===== 抽屉课表：参考「课表-独立版.html」视觉（保留本 App 布局与功能） ===== */
+/* 白色圆角卡片 */
+.tt-drawer .tt-card { background: var(--panel); border: 1px solid var(--border);
+  box-shadow: 0 8px 24px rgba(16,24,40,.08); border-radius: 16px; overflow: hidden; }
+.tt-drawer .tt-card > header.tt-card-head { padding: 14px 16px 8px; border-bottom: 1px solid var(--border);
+  align-items: center; gap: 10px; flex-wrap: wrap; }
+.tt-drawer .tt-head-title { display: flex; align-items: baseline; gap: 12px; min-width: 0; flex: 1 1 auto; }
+.tt-drawer .tt-head-title h3 { margin: 0; font-size: 16px; font-weight: 700; color: var(--text); white-space: nowrap; }
+.tt-drawer .tt-sum { font-size: 12px; color: var(--text-2); }
+
+/* 类别开关（兼作图例） */
+.tt-drawer .tt-toggles { display: flex; gap: 6px; flex-wrap: wrap; }
+.tt-drawer .tt-tg { display: inline-flex; align-items: center; gap: 6px; padding: 5px 11px;
+  border: 1px solid var(--border); background: var(--panel); border-radius: 999px;
+  font-size: 12px; color: var(--text-3); cursor: pointer; transition: .15s; }
+.tt-drawer .tt-tg .sw { width: 10px; height: 10px; border-radius: 3px; display: inline-block; opacity: .3; transition: .15s; }
+.tt-drawer .tt-tg.on .sw { opacity: 1; }
+.tt-drawer .tt-tg .sw.won { background: #0ea76e; }
+.tt-drawer .tt-tg .sw.sel { background: #3d7ffb; }
+.tt-drawer .tt-tg .sw.pend { background: #e08a06; }
+.tt-drawer .tt-tg.on[data-kind="won"] { color: #0a7a51; border-color: #b7e6d1; background: #f2fbf7; }
+.tt-drawer .tt-tg.on[data-kind="selected"] { color: #1f55c4; border-color: #c7d9ff; background: #f4f8ff; }
+.tt-drawer .tt-tg.on[data-kind="pending"] { color: #8f5606; border-color: #f2ddaf; background: #fffaf0; }
+
+/* 周次胶囊工具条 */
+.tt-drawer .tt-toolbar { display: flex; align-items: center; gap: 8px; padding: 10px 16px 12px; flex-wrap: wrap; }
+.tt-drawer .tt-tb-lb { font-size: 12px; color: var(--text-3); }
+.tt-drawer .tt-wk { min-width: 30px; padding: 5px 9px; border: 1px solid var(--border); background: var(--panel);
+  border-radius: 9px; font-size: 12px; color: var(--text-2); cursor: pointer; transition: .15s; }
+.tt-drawer .tt-wk:hover { border-color: #c9d6ea; background: #f7faff; }
+.tt-drawer .tt-wk.on { background: #3d7ffb; border-color: #3d7ffb; color: #fff; font-weight: 600; }
+
+/* 表头：星期 */
+.tt-drawer .tt thead th { background: var(--line-soft, #f1f5f9); color: var(--text-2);
+  font-weight: 600; font-size: 12px; padding: 11px 4px; }
+.tt-drawer .tt thead th .dn { display: block; font-weight: 700; color: var(--text); font-size: 12.5px; letter-spacing: .3px; }
+
+/* 时间列淡底 */
+.tt-drawer .tt td.jie, .tt-drawer .tt th.jie { background: var(--line-soft, #f1f5f9); }
+.tt-drawer .tt td.jie .jie-n { font-weight: 700; color: var(--text); }
+
+/* 课程块：渐变底 + 彩色左条 + 彩色字 + 圆角 + hover 抬升 */
+/* 让 hover 阴影不被格子裁成矩形（否则底部阴影是方的） */
+.tt-drawer .tt-wrap { overflow: visible; }
+.tt-drawer .tt td.tt-cell > .slot-stack,
+.tt-drawer .tt td.tt-cell > .slot-stack > .zone { overflow: visible; }
+.tt-drawer .tt td.tt-cell > .slot-stack .slot {
+  border-radius: 10px; border-left: 3px solid transparent; box-shadow: 0 1px 2px rgba(16,24,40,.06);
+  transition: transform .16s ease, box-shadow .16s ease; position: relative; }
+.tt-drawer .tt td.tt-cell > .slot-stack .slot:hover {
+  filter: none; transform: translateY(-6px) scale(1.02); z-index: 6;
+  box-shadow: 0 14px 26px rgba(16,24,40,.24); }
+.tt-drawer .slot .nm, .tt-drawer .slot .mt { color: inherit !important; }
+.tt-drawer .slot .mt { opacity: 1; }
+.tt-drawer .slot.selected { background: linear-gradient(160deg,#eff5ff,#e2ecff); border-color: transparent; border-left-color: #3d7ffb; color: #1f55c4; }
+.tt-drawer .slot.won      { background: linear-gradient(160deg,#eafaf3,#dcf6e9); border-color: transparent; border-left-color: #0ea76e; color: #0a7a51; }
+.tt-drawer .slot.pending  { background: linear-gradient(160deg,#fff9ec,#fdf0db); border-color: transparent; border-left-color: #e08a06; color: #8f5606; }
+.tt-drawer .slot.mutex    { background: linear-gradient(160deg,#fff9ec,#fdf0db); border-color: transparent; border-left-color: #e08a06; color: #8f5606; }
+.tt-drawer .slot.soft     { background: linear-gradient(160deg,#fff9ec,#fdf0db); border-color: transparent; border-left-color: #e0a94a; border-left-style: dashed; color: #8f5606; }
+.tt-drawer .slot.hard     { background: linear-gradient(160deg,#fdecec,#fbdcdc); border-color: transparent; border-left-color: #e5484d; color: #b42318; }
+.tt-drawer .slot .nm { font-weight: 700; }
+
+/* 周次下拉（点击展开款） */
+.tt-drawer .tt-week-select { width: auto; max-width: 220px; min-width: 128px; padding: 7px 10px; border: 1px solid var(--border);
+  border-radius: 9px; background: var(--panel); color: var(--text); font-size: 12.5px; cursor: pointer; }
+.tt-drawer .tt-week-select:hover { border-color: #c9d6ea; }
+.tt-drawer .tt-week-select:focus { outline: 2px solid rgba(61,127,251,.35); outline-offset: 1px; }
+
+/* 右上角：类别开关 + 冲突分类下拉 */
+.tt-drawer .tt-head-tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+/* 冲突：红色胶囊（只看有冲突的课） */
+.tt-drawer .tt-tg .sw.conflict { background: #e5484d; opacity: 1; }
+.tt-drawer .tt-tg.on[data-kind="conflict"] { color: #b42318; border-color: #fbcaca; background: #fef2f2; }
+
+/* 课程色块：侧边深色装饰条 */
+.tt-drawer .tt td.tt-cell > .slot-stack .slot {
+  border-left-width: 0;
+  padding-left: 10px;
+}
+.tt-drawer .tt td.tt-cell > .slot-stack .slot::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 6px;
+  border-radius: 10px 0 0 10px;
+  background: var(--slot-bar, #94a3b8);
+  pointer-events: none;
+}
+.tt-drawer .slot.selected { --slot-bar: linear-gradient(180deg, #1f55c4, #4b86ff); }
+.tt-drawer .slot.won      { --slot-bar: linear-gradient(180deg, #0a7a51, #12b779); }
+.tt-drawer .slot.pending,
+.tt-drawer .slot.mutex    { --slot-bar: linear-gradient(180deg, #b56a00, #f0a02a); }
+.tt-drawer .slot.soft     { --slot-bar: linear-gradient(180deg, #c0842c, #f0b64a); }
+.tt-drawer .slot.hard     { --slot-bar: linear-gradient(180deg, #b42318, #ef5350); }
+
+/* ---- 学分统计（选课名单）---- */
+.credit-table { width: 100%; border-collapse: collapse; table-layout: fixed; font-variant-numeric: tabular-nums; }
+.credit-table th, .credit-table td { padding: 6px 8px; border-bottom: 1px solid var(--border, #e9eef5); text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.credit-table thead th { background: #f7f9fc; color: var(--text-2, #5c6879); font-weight: 600; font-size: 12px; }
+.credit-table th.num, .credit-table td.num { text-align: right; }
+.credit-table tfoot td { font-weight: 700; background: #fafbfd; border-top: 1px solid var(--border, #e9eef5); }
+.credit-table tbody tr:hover td { background: #f9fbff; }
+.credit-matrix thead th { white-space: normal; }
+@media (max-width: 760px) { .credit-table th, .credit-table td { padding: 5px 6px; } }
+.credit-row-clickable { cursor: pointer; }
+.credit-row-clickable:hover td { background: #f0f6ff; }
+.credit-caret { display: inline-block; width: 14px; color: #94a3b8; transition: transform .15s ease; }
+.credit-row-clickable.open .credit-caret { transform: rotate(90deg); }
+.credit-detail > td { background: #fafbfd; padding: 0; }
+.credit-courses { padding: 4px 10px 8px; display: flex; flex-direction: column; }
+.cc-course { border-bottom: 1px dashed #eef2f7; }
+.cc-course:last-child { border-bottom: none; }
+.cc-course-head { display: flex; align-items: center; gap: 8px; padding: 6px 2px; cursor: pointer; font-size: 13px; }
+.cc-course-head:hover { background: #f5f9ff; }
+.cc-caret { display: inline-block; width: 12px; color: #94a3b8; transition: transform .15s ease; }
+.cc-course.open .cc-caret { transform: rotate(90deg); }
+.cc-name { color: var(--text, #1b2330); }
+.cc-code { color: var(--text-3, #96a2b3); font-size: 12px; }
+.cc-brief { margin-left: auto; color: var(--text-3, #96a2b3); font-size: 12.5px; white-space: nowrap; }
+.cc-sub { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 28px; padding: 2px 0 8px 22px; }
+.cc-sub .cc-wide { grid-column: 1 / -1; }
+@media (max-width: 560px) { .cc-sub { grid-template-columns: 1fr; } }
+.cc-field { display: flex; justify-content: space-between; gap: 10px; font-size: 12.5px; line-height: 1.5; min-width: 0; }
+.cc-label { color: var(--text-3, #96a2b3); white-space: nowrap; }
+.cc-val { color: var(--text, #1b2330); text-align: right; word-break: break-word; min-width: 0; }
+.credit-sec { display: flex; flex-direction: column; gap: 10px; }
+.credit-bar { display: flex; align-items: center; gap: 10px; }
+.credit-bar-title { font-weight: 600; font-size: 14px; color: var(--text, #1b2330); }
+.credit-cards { display: flex; flex-direction: column; gap: 12px; }
+.credit-card { margin: 0; }

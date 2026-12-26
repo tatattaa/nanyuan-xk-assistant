@@ -31,14 +31,6 @@ const MAX_ATTEMPTS_RR = 31;
 //: 🔴 改一处必须改另一处。
 const NOT_OPEN_RETRY_WAIT_S = 1;
 
-//: 「教务未开放」的耐心（秒），同样是镜像：权威在
-//: `engine/runner.py::NOT_OPEN_GRACE_S`（轮流 60）/ `SERIAL_NOT_OPEN_GRACE_S`（串行 30），
-//: 取用入口 `not_open_grace_for_mode()`。🔴 **改一处必须改另一处** ——
-//: 它出现在「派发方式」的说明文字里，说错了就是在骗用户。
-//: （这三行只用于**显示**；真正的收口由后端计时决定。）
-const NOT_OPEN_GRACE_SERIAL_S = 30;
-const NOT_OPEN_GRACE_ROUND_ROBIN_S = 60;
-
 /* 当前派发方式（**界面值**，也就是即将提交给后端的那一个）。
    ⚠️ 前端不认识这个下拉时（后端太旧）也回 `round_robin` —— 与
    `engine/plan.py::normalize_retry_mode()` 的兜底方向一致。 */
@@ -49,12 +41,6 @@ function currentRetryMode() {
 /* 这个派发方式下「抢课」的次数上限。镜像后端 `max_attempts_for_mode()`。 */
 function maxAttemptsForMode(mode) {
   return (mode || 'round_robin') === 'round_robin' ? MAX_ATTEMPTS_RR : MAX_ATTEMPTS;
-}
-
-/* 这个派发方式下「等教务开放」的耐心（秒）。镜像后端 `not_open_grace_for_mode()`。 */
-function notOpenGraceForMode(mode) {
-  return (mode || 'round_robin') === 'round_robin'
-    ? NOT_OPEN_GRACE_ROUND_ROBIN_S : NOT_OPEN_GRACE_SERIAL_S;
 }
 
 /* 把清单里每一项的 `max_attempts` 对齐到**当前派发方式**的上限。
@@ -81,7 +67,7 @@ function applyModeAttempts() {
 //: 🔴 **唯一权威就是这三行** —— 标题旁的版本徽章、页面最底部的页脚，
 //:    都由 `fillVersionFooter()` 从这里注入（index.html 里只放空壳 `data-ver` / `data-footer`）。
 //:    **改版本号只改 `APP_VERSION` 一处**，别去 HTML 里再写一遍（那必然漏改）。
-const APP_VERSION = 'v1.2.0';
+const APP_VERSION = 'v1.3.0';
 const SCHOOL_SYS = '正方教务系统 V-9.0';
 const DISCLAIMER =
   '本工具仅供个人学习与技术研究使用，非学校官方工具，与学校及教务部门无关。' +
@@ -156,8 +142,6 @@ const S = {
   // 但教务那边的会话会（退出登录 / Cookie 到期 / 被挤下线）。所以看 sessionState，
   // 不看 hasSession；并靠 /api/session/check 定期真的打一次教务来核实。
   sessionState: 'none',   // none | expired | ok | unverified
-  sessionInvalidMsg: '',
-  sessionCheckedAt: 0,    // 服务端上次**联网核实**的时刻（epoch 秒），0=从没核实过（仅供展示）
   sessionNextCheckMs: 0,  // 下次允许探活的**本地**时刻（ms）；成功失败都退避，防空转
   sessionChecking: false, // 探活请求是否在飞（防止轮询叠请求）
   planMeta: null,    // 清单落盘槽位描述（路径/项数/存入时刻/是否用户主动加载而来）
@@ -289,52 +273,11 @@ $('accessKeyInput').addEventListener('keydown', (e) => {
   if (e.key === 'Enter') $('btnAccessKey').click();
 });
 
-// ---------- 顶栏胶囊 ----------
-
-function setPill(el, text, cls, pulse) {
-  el.className = 'pill' + (cls ? ' ' + cls : '');
-  el.innerHTML = `<span class="dot${pulse ? ' pulse' : ''}"></span>${esc(text)}`;
-}
-
-/* 画「登录态」那枚胶囊。
-   ⚠️ 判据是 S.sessionState，**不是**「服务端有没有会话对象」——
-   后者只说明「内存里攥着一份凭据」，教务那边早就可能把它踢了。
-   四个取值分别对应四种话术，别合并：
-     none        → 未登录
-     expired     → 登录已失效（红，鼠标悬停看原因）
-     ok          → 已登录（真的联网核实过）
-     unverified  → 已登录·未核实（黄，提醒你别太信这枚胶囊） */
-function renderSessionPill() {
-  const el = $('pillSession');
-  switch (S.sessionState) {
-    case 'ok':
-      setPill(el, '已登录', 'ok');
-      el.title = S.sessionCheckedAt
-        ? `已联网核实：${new Date(S.sessionCheckedAt * 1000).toLocaleTimeString('zh-CN', { hour12: false })}`
-        : '';
-      break;
-    case 'expired':
-      setPill(el, '登录已失效', 'err');
-      el.title = (S.sessionInvalidMsg || '教务那边已经不认这个登录态了')
-        + '\n请重新登录（输入学号密码）。';
-      break;
-    case 'unverified':
-      setPill(el, '已登录·未核实', 'warn');
-      el.title = '还没联网核实过这个登录态是否有效';
-      break;
-    default:
-      setPill(el, '未登录', '');
-      el.title = '';
-  }
-  renderGate();   // 登录态一变，就切换「登录门 / 主体」的显隐
-}
-
 /* ⭐ 登录门（2026-10-01）：未登录时只显示登录卡，登录成功后才进入南苑抢课助手主体。
-   判据仍是 S.sessionState（不是「服务端有没有会话对象」）——与 renderSessionPill 一致：
+   判据仍是 S.sessionState（不是「服务端有没有会话对象」）：
      none / expired → 显示登录门、藏起主体；
      ok / unverified → 显示主体、藏起登录门。
-   ⚠️ 顶栏胶囊（pillSession/pillOpen/pillTask 等）在登录门阶段仍保留，
-   但顶部「学期信息」等主体专属胶囊一起藏掉，避免「门还没开就露半截身子」。 */
+   ⚠️ 主体专属的「学期信息」等需要跟着一起藏掉，避免「门还没开就露半截身子」。 */
 function renderGate() {
   const gate = $('loginGate');
   const main = $('mainApp');
@@ -348,14 +291,12 @@ function renderGate() {
   // 主体专属的顶栏胶囊（学期信息）只在进入主体后才有意义
   const pillSem = $('pillSemester');
   if (pillSem) pillSem.style.display = logged ? '' : 'none';
-  // 未登录时顶栏其余状态胶囊也一并收起，只留标题 + 登录态一枚
-  for (const id of ['pillOpen', 'pillClock', 'pillTask']) {
-    const el = document.getElementById(id);
-    if (el) el.style.display = logged ? '' : 'none';
-  }
   // 「退出登录」按钮只在登录后（主体页）显示；登录门里没有会话可清
   const btnDrop = $('btnDrop');
   if (btnDrop) btnDrop.style.display = logged ? '' : 'none';
+  // 登录门没有顶栏，校园网入口钉在右上角；进入主体后改由顶栏那个按钮承担
+  const netEntry = $('netEntryGate');
+  if (netEntry) netEntry.style.display = logged ? 'none' : '';
 }
 
 /* 任何一条接口报回「登录态失效」时立刻翻牌 + 播一条日志 —— 不必等下一次轮询，
@@ -368,9 +309,7 @@ function renderGate() {
 function noteSessionExpired(msg) {
   if (S.sessionState === 'expired') return;   // 只播一次，别刷屏
   S.sessionState = 'expired';
-  if (msg) S.sessionInvalidMsg = msg;
-  renderSessionPill();
-  setPill($('pillOpen'), '状态未知', '');
+  renderGate();
   S.isOpen = null;
   logLine(`⚠️ 登录态已失效（${msg || '教务那边已经不认这个登录态了'}）；`
     + '请重新登录（输入学号密码）', 'err');
@@ -395,10 +334,9 @@ function maybeCheckSession() {
   api('GET', '/api/session/check')
     .then((r) => {
       if (r && r.skipped) return;      // 后端说抢课中，跳过
-      S.sessionCheckedAt = r.checked_at || 0;
       if (S.sessionState !== 'expired') {
         S.sessionState = 'ok';
-        renderSessionPill();
+        renderGate();
       }
     })
     .catch((e) => {
@@ -434,35 +372,14 @@ async function refreshState(opts) {
     // 现在服务端多报一个 session_state（none/expired/ok/unverified），
     // 并且前端会定期去 /api/session/check 真的打一次教务核实。
     S.sessionState = s.session_state || (s.has_session ? 'ok' : 'none');
-    S.sessionInvalidMsg = s.session_invalid_msg || '';
-    S.sessionCheckedAt = s.session_checked_at || 0;
-    renderSessionPill();
-    // `inited` / `is_open` 同样只是**上次 init 时**的快照，登录态一失效就毫无意义
-    // （不能一边说「登录已失效」一边说「选课已开放」，那是自相矛盾）。
-    if (S.sessionState === 'expired') {
-      setPill($('pillOpen'), '状态未知', '');
-    } else if (s.inited) {
-      if (s.is_open) setPill($('pillOpen'), '选课已开放', 'ok');
-      else setPill($('pillOpen'), '未到选课期', 'warn');
-    } else {
-      setPill($('pillOpen'), '状态未知', '');
-    }
+    renderGate();
+    // `inited` / `is_open` 只是**上次 init 时**的快照，登录态一失效就毫无意义。
     // 存下来供学分条等组件区分「未开放」与「未登录」两种读不到数据的情形
     S.isOpen = (s.inited && S.sessionState === 'ok') ? !!s.is_open : null;
 
-    // 时钟：定时开抢的命根子，状态要一眼看见
+    // 时钟：定时开抢的命根子
     S.clock = s.clock || null;
     S.schedule = s.schedule || null;
-    renderClock(s.clock);
-
-    // 顶部固定栏「任务状态」胶囊：抢课**或**蹲课任一在跑都算「运行中」。
-    // 蹲课是独立任务（s.wait_running），但它同样在发请求，顶部状态不该在蹲课时
-    // 还显示「空闲」——用户会以为没在跑。
-    if (s.running || s.wait_running) {
-      setPill($('pillTask'), '运行中', 'info', true);
-    } else {
-      setPill($('pillTask'), '空闲', '');
-    }
     S.running = s.running;
     // ⚠️ 这里**不要**去修正事件游标 `S.seq`。
     // 曾经想在这里写「S.seq > 服务端 seq 就归零」，但那是个竞态：`s` 是几秒前
@@ -661,20 +578,6 @@ async function refreshState(opts) {
 }
 
 // ---------- 时钟与倒计时 ----------
-
-function renderClock(c) {
-  if (!c || !c.synced) {
-    setPill($('pillClock'), '时钟未校准', S.running ? 'warn' : '');
-    return;
-  }
-  const off = c.offset_ms;
-  const dir = off >= 0 ? '慢' : '快';        // 服务器快 → 本地慢
-  setPill($('pillClock'), `本地钟${dir} ${Math.abs(off)}ms`, 'ok');
-  $('pillClock').title =
-    `服务器 - 本地 = ${off >= 0 ? '+' : ''}${off} ms\n` +
-    `不确定度 ±${c.uncertainty_ms} ms（${c.samples} 次采样，最小 RTT ${c.rtt_ms} ms）\n` +
-    `建议提前开火 ${c.lead_ms} ms`;
-}
 
 // 服务器当前时刻 = 本地时刻 + 偏差，据此做本地倒计时（无需再问后端）
 function serverNow() {
@@ -947,6 +850,17 @@ function planCreditLocal() {
 
 /* 顶部固定栏的「学期信息」胶囊：学年 / 学期 / 轮次 + 选课时间（来自教务选课首页）。
    数据源是 S.credit（后端 credit_snapshot → CreditInfo.as_dict），字段 year/term/round/time_text。 */
+/* 把「2026-09-29 13:00:00 - 2026-10-01 13:00:00」压成「09-29 13:00 → 10-01 13:00」，
+   顶栏第二行放得下短格式；完整时间仍挂在标题(title)里。 */
+function condenseTimeRange(t) {
+  if (!t) return '';
+  const re = /(\d{4})-(\d{2})-(\d{2})\s*(\d{2}:\d{2})/g;
+  const parts = [];
+  let m;
+  while ((m = re.exec(t))) parts.push(`${m[2]}-${m[3]} ${m[4]}`);
+  return parts.length >= 2 ? `${parts[0]} → ${parts[1]}` : t;
+}
+
 function renderSemester(c) {
   const el = $('pillSemester');
   if (!el) return;
@@ -956,19 +870,17 @@ function renderSemester(c) {
   const time = (c && c.time_text) || '';
   // 学年/学期/轮次至少有一项才算「读到」，否则显示占位。
   if (!year && !term && !round) {
-    el.textContent = '学期信息';
-    el.classList.add('muted');
+    el.innerHTML = '<span class="tb-ctx-main muted">学期信息</span>';
     el.title = '尚未从教务选课首页读到学期/轮次信息';
     return;
   }
-  const seg = [];
-  if (year) seg.push(`${year} 学年`);
-  if (term) seg.push(`${term} 学期`);
-  if (round) seg.push(round);
-  const head = seg.join(' ');
-  el.textContent = head + (time ? `（选课时间：${time}）` : '');
-  el.classList.remove('muted');
-  el.title = (time ? `选课时间：${time}` : '') + '　·　来自教务选课首页';
+  const head = [year ? `${year} 学年` : '', term ? `${term} 学期` : '', round]
+    .filter(Boolean).join(' · ');
+  const sub = condenseTimeRange(time);
+  el.innerHTML =
+    `<span class="tb-ctx-main">${esc(head)}</span>` +
+    (sub ? `<span class="tb-ctx-sub">选课 ${esc(sub)}</span>` : '');
+  el.title = (time ? `选课时间：${time}\n` : '') + '来自教务选课首页';
 }
 
 function renderCredit(c) {
@@ -1653,7 +1565,7 @@ async function loadCoursesSnapshot(forceKey) {
       + '<br>' + clsTip
       + (S.isOpen === true ? '<br>现在是开放期 —— 点「搜索」拿到的才是实时数据。' : '')
       + '<br>看完想回到正常状态：点标题栏右侧的「<b>✕ 取消查看</b>」（会清空这个列表）；'
-      + '或者点「<b>🔄 刷新</b>」重新问一次教务 —— '
+      + '或者点「<b>刷新</b>」重新问一次教务 —— '
       + (S.isOpen === true
         ? '**现在教务是开放的**，刷新后会自动切回实时数据。'
         : '教务开放后刷新会自动切回实时数据。'),
@@ -1814,7 +1726,7 @@ async function refreshCourseSearch() {
         + '要继续看上次保存的，点「📂 上次数据」。', 'warn');
     }
   } finally {
-    if (btn) { btn.disabled = false; btn.textContent = '🔄 刷新'; }
+    if (btn) { btn.disabled = false; btn.textContent = '刷新'; }
     renderCoursesSnapBtn();
   }
 }
@@ -1908,7 +1820,18 @@ async function loadAcademic() {
   try {
     const r = await api('GET', '/api/academic');
     renderAcademic(r);
-    logLine(`学业情况统计已更新（课程性质 ${(r.kcxz || []).length} 类 / 学生 ${(r.students || []).length} 名）`, 'ok');
+    const st = (r && r.status) || 'ok';
+    // 有学生汇总行、但没有课程性质分项 → 教务没给明细，按「未开放」处理
+    const detailMissing = st === 'ok' && (r.kcxz || []).length === 0 && (r.students || []).length > 0;
+    const stEff = detailMissing ? 'unopened' : st;
+    const okLike = stEff === 'ok' || stEff === 'empty';
+    const detail = okLike
+      ? `已更新（课程性质 ${(r.kcxz || []).length} 类 / 学生 ${(r.students || []).length} 名）`
+      : stEff === 'unopened' ? '教务未开放学业数据'
+      : stEff === 'auth' ? '登录态已失效，需重新登录'
+      : stEff === 'network' ? '网络异常，读取失败'
+      : '读取失败';
+    logLine('学业情况：' + detail, okLike ? 'ok' : 'err');
     return r;
   } catch (e) {
     logLine('读取学业情况失败：' + e.message, 'err');
@@ -1926,23 +1849,35 @@ function renderAcademic(r) {
   if (!box) return;
   const kcxz = (r && r.kcxz) || [];
   const students = (r && r.students) || [];
+  const status = (r && r.status) || 'ok';
+  const msgBox = (text, color) => `<div class="empty" style="color:${color || 'var(--text-3)'}">${esc(text)}</div>`;
+  // status 为 ok 但 kcxz 为空（只有学生汇总、没有课程性质分项）同样视为「教务未开放学业数据」
+  if (status === 'unopened' || (status === 'ok' && students.length > 0 && kcxz.length === 0)) {
+    if (card) card.style.display = '';
+    box.innerHTML = msgBox('教务未开放学业数据');
+    return;
+  }
+  if (status === 'auth') {
+    if (card) card.style.display = '';
+    box.innerHTML = msgBox('登录态已失效，请重新登录后查看学业数据', 'var(--amber, #b45309)');
+    return;
+  }
+  if (status === 'network' || status === 'error') {
+    if (card) card.style.display = '';
+    const why = ((r && r.signature && r.signature.probes) || [])
+      .map(p => p.error_kind || (p.status != null ? ('HTTP ' + p.status) : ''))
+      .filter(Boolean).join(' / ');
+    box.innerHTML = msgBox('读取学业数据失败' + (why ? '（' + why + '）' : ''), 'var(--red)');
+    return;
+  }
   if (!students.length) {
-    if (card) card.style.display = 'none';
+    if (card) card.style.display = '';
     box.innerHTML = '<div class="empty">暂无学业情况数据</div>';
     return;
   }
   if (card) card.style.display = '';
   // 取第一个学生（学生端就本人一条）
   const s = students[0];
-  const base = [
-    ['学号', s.XH], ['姓名', s.XM], ['性别', s.XBMC], ['学院', s.JGMC],
-    ['专业', s.ZYMC], ['年级', s.NJMC], ['班级', s.BJMC], ['校区', s.XQMC],
-  ].filter(([, v]) => v != null && v !== '');
-
-  // 基础信息条
-  const infoHtml = base.map(([k, v]) =>
-    `<span class="kv"><span class="muted">${esc(k)}</span> <b>${esc(v)}</b></span>`
-  ).join('<span class="sep">·</span>');
 
   // 汇总：毕业要求学分 / 获得总学分
   const yq = s.YQZDXF, hd = s.HDXF;
@@ -1963,7 +1898,6 @@ function renderAcademic(r) {
   }).join('');
 
   box.innerHTML =
-    `<div class="acad-info">${infoHtml}</div>` +
     `<div class="acad-summary">${summaryHtml}</div>` +
     `<div class="tt-scroll"><table class="acad-table"><thead><tr>` +
     `<th>学分</th>${headCells}</tr></thead><tbody>` +
@@ -1972,6 +1906,203 @@ function renderAcademic(r) {
     `<tr><td class="acad-label">在修</td>${rowOf('KCXZZXXF')}</tr>` +
     `</tbody></table></div>`;
 }
+
+/* 学分统计（选课名单）：从教务「选课名单查询」(N255010) 拉全部学期课程，按课程性质/学期汇总学分。
+   教务该查询分页被服务端固定为 10 条且忽略 page/rows 参数，因此：先取一页，若 totalCount 大于已取条数，
+   再用课程代码(kch)的子串过滤把其余行补全（同一 term 内 kch 命中数很小，能稳定覆盖）。前端聚合，无需后端改动。 */
+let rosterLoaded = false;
+let rosterLoading = false;
+
+async function loadRosterStats(force) {
+  if (rosterLoading) return;
+  if (rosterLoaded && !force) return;
+  rosterLoading = true;
+  const btn = $('btnRosterStats');
+  const box = $('rosterStats');
+  if (btn) { btn.disabled = true; btn.textContent = '统计中…'; }
+  if (box) box.innerHTML = '<div class="empty">正在从教务读取选课名单…</div>';
+  const subs = ['0','1','2','3','4','5','6','7','8','9','C','N','F','U','A','B','E'];
+  try {
+    const y = new Date().getFullYear();
+    const years = [y - 4, y - 3, y - 2, y - 1, y];
+    const byId = {};
+    for (const yy of years) {
+      for (const q of [3, 12]) {
+        let base;
+        try { base = await api('POST', '/api/roster', { form: { xnm: String(yy), xqm: String(q) } }); }
+        catch (e) { continue; }
+        if (!base || !base.ok || !base.json) continue;
+        const j = base.json;
+        const total = j.totalCount || 0;
+        if (!total) continue;
+        const got = {};
+        (j.items || []).forEach((it) => { if (it && it.xkcx_id) got[it.xkcx_id] = it; });
+        if (total > Object.keys(got).length) {
+          for (const s of subs) {
+            let rr;
+            try { rr = await api('POST', '/api/roster', { form: { xnm: String(yy), xqm: String(q), kch: s } }); }
+            catch (e) { continue; }
+            if (rr && rr.ok && rr.json && rr.json.items) {
+              rr.json.items.forEach((it) => { if (it && it.xkcx_id) got[it.xkcx_id] = it; });
+            }
+            if (Object.keys(got).length >= total) break;
+          }
+        }
+        Object.keys(got).forEach((k) => { byId[k] = got[k]; });
+      }
+    }
+    const items = Object.keys(byId).map((k) => byId[k]);
+    renderRosterStats(items);
+    rosterLoaded = items.length > 0;
+    logLine('学分统计：' + items.length + ' 门课程', items.length ? 'ok' : 'err');
+    return items;
+  } catch (e) {
+    if (box) box.innerHTML = '<div class="empty" style="color:var(--red)">统计失败：' + esc(e.message) + '</div>';
+    logLine('学分统计失败：' + e.message, 'err');
+    return null;
+  } finally {
+    rosterLoading = false;
+    if (btn) { btn.disabled = false; btn.textContent = '刷新'; }
+  }
+}
+
+function renderRosterStats(items) {
+  const box = $('rosterStats');
+  const meta = $('rosterStatMeta');
+  if (!box) return;
+  const arr = (items || []).filter(Boolean);
+  if (!arr.length) {
+    if (meta) meta.textContent = '';
+    box.innerHTML = '<div class="empty">教务未返回选课名单数据</div>';
+    return;
+  }
+  const num = (v) => { const n = parseFloat(v); return isFinite(n) ? n : 0; };
+  const termOf = (it) => (it.xnmc || '—') + ' 第' + (it.xqmc || '?') + '学期';
+  const catMap = new Map(), termMap = new Map(), cell = new Map();
+  const catCourses = new Map(), termCourses = new Map();
+  const catOrder = [];
+  let totalCredit = 0;
+  arr.forEach((it) => {
+    const c = it.kcxzmc || '未分类';
+    const t = termOf(it);
+    const xf = num(it.xf);
+    totalCredit += xf;
+    if (!catMap.has(c)) { catMap.set(c, { count: 0, credit: 0 }); catOrder.push(c); }
+    if (!termMap.has(t)) { termMap.set(t, { count: 0, credit: 0, xnmc: it.xnmc || '', xqmc: String(it.xqmc || '') }); }
+    const cm = catMap.get(c); cm.count += 1; cm.credit += xf;
+    const tm = termMap.get(t); tm.count += 1; tm.credit += xf;
+    const key = c + '||' + t;
+    cell.set(key, (cell.get(key) || 0) + xf);
+    const row = {
+      kcmc: it.kcmc || '', kch: it.kch || '', xf: xf, term: t,
+      xkbjmc: it.xkbjmc, xnmc: it.xnmc, xqmc: it.xqmc, kkxymc: it.kkxymc,
+      jsmc: it.jsmc, sksj: it.sksj, jxdd: it.jxdd, qsjsz: it.qsjsz,
+      cxbj: it.cxbj, kklxmc: it.kklxmc, kcxzmc: it.kcxzmc,
+    };
+    if (!termCourses.has(t)) termCourses.set(t, []);
+    termCourses.get(t).push(row);
+    if (!catCourses.has(c)) catCourses.set(c, []);
+    catCourses.get(c).push(row);
+  });
+  const terms = Array.from(termMap.keys()).sort((a, b) => {
+    const A = termMap.get(a), B = termMap.get(b);
+    if (A.xnmc !== B.xnmc) return A.xnmc < B.xnmc ? -1 : 1;
+    return (parseInt(A.xqmc, 10) || 0) - (parseInt(B.xqmc, 10) || 0);
+  });
+  const cats = catOrder.slice().sort((a, b) => catMap.get(b).credit - catMap.get(a).credit);
+  const fmt = (n) => (Number.isInteger(n) ? String(n) : n.toFixed(1));
+  // 二级展开：收起时课程行只显示「课程性质 · 学分」；展开后显示完整明细
+  const courseListHtml = (list) => {
+    if (!list || !list.length) return '<div class="credit-courses"><div class="empty" style="padding:6px 2px">无</div></div>';
+    const val = (v) => esc(v == null || v === '' ? '—' : v);
+    return '<div class="credit-courses">' + list.map((c) => {
+      const fields = [
+        ['选课来源', c.xkbjmc], ['学年', c.xnmc], ['学期', c.xqmc],
+        ['开课学院', c.kkxymc], ['教师名称', c.jsmc], ['上课时间', c.sksj],
+        ['教学地点', c.jxdd], ['起始结束周', c.qsjsz], ['学分', fmt(num(c.xf))],
+        ['是否重修', c.cxbj], ['课程性质', c.kcxzmc],
+      ];
+      return '<div class="cc-course">' +
+        '<div class="cc-course-head"><span class="cc-caret">▸</span>' +
+          '<span class="cc-name">' + esc(c.kcmc) + '</span>' +
+          '<span class="cc-code">' + esc(c.kch) + '</span>' +
+          '<span class="cc-brief">' + val(c.kcxzmc) + ' · ' + fmt(num(c.xf)) + ' 学分</span></div>' +
+        '<div class="cc-sub" style="display:none">' + fields.map((f) =>
+          '<div class="cc-field' + (f[2] ? ' cc-wide' : '') + '"><span class="cc-label">' + f[0] + '</span><span class="cc-val">' + val(f[1]) + '</span></div>'
+        ).join('') + '</div>' +
+      '</div>';
+    }).join('') + '</div>';
+  };
+  if (meta) meta.textContent = '共 ' + arr.length + ' 门 · 总学分 ' + fmt(totalCredit) +
+    ' · 课程性质 ' + cats.length + ' 类 · 学期 ' + terms.length + ' 个';
+
+  // 卡片 1：按学期
+  let html = '<section class="card credit-card"><header><span>按学期</span></header><div class="body tight">' +
+    '<div class="tt-scroll"><table class="credit-table">' +
+    '<thead><tr><th>学期</th><th class="num">门数</th><th class="num">学分</th></tr></thead><tbody>';
+  terms.forEach((t) => {
+    const m = termMap.get(t);
+    html += '<tr class="credit-row-clickable"><td><span class="credit-caret">▸</span>' + esc(t) + '</td><td class="num">' + m.count +
+      '</td><td class="num">' + fmt(m.credit) + '</td></tr>';
+    html += '<tr class="credit-detail" style="display:none"><td colspan="3">' + courseListHtml(termCourses.get(t)) + '</td></tr>';
+  });
+  html += '</tbody><tfoot><tr><td>合计</td><td class="num">' + arr.length + '</td><td class="num">' + fmt(totalCredit) + '</td></tr></tfoot></table></div></div></section>';
+
+  // 卡片 2：按课程性质
+  html += '<section class="card credit-card"><header><span>按课程性质</span></header><div class="body tight">' +
+    '<div class="tt-scroll"><table class="credit-table">' +
+    '<thead><tr><th>课程性质</th><th class="num">门数</th><th class="num">学分</th></tr></thead><tbody>';
+  cats.forEach((c) => {
+    const m = catMap.get(c);
+    html += '<tr class="credit-row-clickable"><td><span class="credit-caret">▸</span>' + esc(c) + '</td><td class="num">' + m.count +
+      '</td><td class="num">' + fmt(m.credit) + '</td></tr>';
+    const list = (catCourses.get(c) || []).slice();
+    html += '<tr class="credit-detail" style="display:none"><td colspan="3">' + courseListHtml(list) + '</td></tr>';
+  });
+  html += '</tbody><tfoot><tr><td>合计</td><td class="num">' + arr.length + '</td><td class="num">' + fmt(totalCredit) + '</td></tr></tfoot></table></div></div></section>';
+
+  // 卡片 3：学分矩阵
+  html += '<section class="card credit-card"><header><span>学分矩阵（课程性质 × 学期）</span></header><div class="body tight" style="overflow-x:auto">' +
+    '<table class="credit-table credit-matrix">' +
+    '<thead><tr><th>课程性质</th>' + terms.map((t) => '<th class="num">' + esc(t) + '</th>').join('') + '<th class="num">合计</th></tr></thead><tbody>';
+  cats.forEach((c) => {
+    html += '<tr><td>' + esc(c) + '</td>';
+    terms.forEach((t) => {
+      const v = cell.get(c + '||' + t) || 0;
+      html += '<td class="num">' + (v ? fmt(v) : '·') + '</td>';
+    });
+    html += '<td class="num"><b>' + fmt(catMap.get(c).credit) + '</b></td></tr>';
+  });
+  html += '</tbody><tfoot><tr><td>学期合计</td>';
+  terms.forEach((t) => { html += '<td class="num"><b>' + fmt(termMap.get(t).credit) + '</b></td>'; });
+  html += '<td class="num"><b>' + fmt(totalCredit) + '</b></td></tr></tfoot></table></div></section>';
+
+  box.innerHTML = html;
+  // 点击「按学期 / 按课程性质」的行展开对应课程（学分矩阵不参与）
+  box.onclick = function (ev) {
+    // 只点课程标题行才展开/收起；点展开后的明细面板不收起（避免误触）
+    const head = ev.target && ev.target.closest ? ev.target.closest('.cc-course-head') : null;
+    if (head) {
+      const course = head.closest('.cc-course');
+      const sub = course && course.querySelector('.cc-sub');
+      if (sub) {
+        const openC = sub.style.display === 'none';
+        sub.style.display = openC ? '' : 'none';
+        course.classList.toggle('open', openC);
+      }
+      return;
+    }
+    const tr = ev.target && ev.target.closest ? ev.target.closest('tr.credit-row-clickable') : null;
+    if (!tr) return;
+    const detail = tr.nextElementSibling;
+    if (!detail || !detail.classList.contains('credit-detail')) return;
+    const open = detail.style.display === 'none';
+    detail.style.display = open ? '' : 'none';
+    tr.classList.toggle('open', open);
+  };
+}
+
+window.qkLoadRosterStats = loadRosterStats;
 
 function renderSelected() {
   const box = $('selList');
@@ -1989,7 +2120,9 @@ function renderSelected() {
   $('selCount').textContent = `共 ${S.selected.length} 门 · 已抢 ${won.length} · 已选 ${other.length} · ${stamp} 读`;
 
   if (!S.selected.length) {
-    box.innerHTML = '<div class="empty">这学期还没有已选课程</div>';
+    box.innerHTML = '<div class="empty">' +
+      (S.isOpen === false ? '当前不属于选课阶段，教务系统未开放数据' : '这学期还没有已选课程') +
+      '</div>';
     return;
   }
   const group = (title, tip, list) => {
@@ -2353,13 +2486,20 @@ function renderTimetable() {
   const weeks = new Set();
   for (const e of all) for (const s of e.slots) for (const w of s.weeks || []) weeks.add(w);
   refreshWeekOptions(weeks);
+  renderTTWeeks(weeks);
 
+  if (!S.ttCats) S.ttCats = { won: true, selected: true, pending: true };
   const entries = all
     .map((e) => ({
       ...e,
       slots: S.weekFilter ? e.slots.filter((s) => !s.weeks || s.weeks.includes(S.weekFilter)) : e.slots,
     }))
-    .filter((e) => e.slots.length);
+    .filter((e) => e.slots.length)
+    .filter((e) => S.ttCats[e.kind] !== false)
+    .filter((e) => {
+      if (!S.ttConflictOnly) return true;
+      return e.kind === 'pending' && markOf(e.key) !== 'none';
+    });
 
   if (!entries.length) {
     wrap.innerHTML = `<div class="empty">${S.selectedLoaded
@@ -2384,7 +2524,9 @@ function renderTimetable() {
   }
 
   const html = ['<table class="tt"><thead><tr><th class="jie">节次</th>'];
-  for (let w = 1; w <= 7; w++) html.push(`<th>${WD_NAMES[w]}</th>`);
+  for (let w = 1; w <= 7; w++) {
+    html.push(`<th><span class="dn">${WD_NAMES[w]}</span></th>`);
+  }
   html.push('</tr></thead><tbody>');
 
   for (let j = 1; j <= maxJie; j++) {
@@ -2656,9 +2798,9 @@ function chipHtml({ e, s }) {
                : '已选（教务未提供退课入口，非抢课所得）';
   const title = [
     e.kcmc,
-    head,
     s.jie_text,
     s.weeks_text || '周次未标注',
+    head,
     kindCn,
     tag,
     quiet,
@@ -2667,10 +2809,11 @@ function chipHtml({ e, s }) {
   // ⚠️ 两条副信息必须包在**同一个 `.meta`** 里 —— 格子里它们要能**自然回流**：
   //    内容短就并成一行（`节次·周次 · 地点`），长就自己折行，一个字符都不省略。
   //    拆成两个平级块的话，CSS 没法只让「它们俩」并排。
-  return `<span class="slot ${cls}" title="${esc(title)}">` +
+  return `<span class="slot ${cls}" data-detail="${esc(title)}">` +
     `<span class="nm">${tag ? '⚠ ' : ''}${esc(e.kcmc || '')}</span>` +
     `<span class="meta">` +
-      `<span class="mt">${esc(s.jie_text)}${s.weeks_text ? ' · ' + esc(s.weeks_text) : ''}</span>` +
+      `<span class="mt mt-jie">${esc(s.jie_text)}</span>` +
+      (s.weeks_text ? `<span class="mt mt-week">${esc(s.weeks_text)}</span>` : '') +
       (head ? `<span class="mt mt-ad">${esc(head)}</span>` : '') +
     `</span>` +
     '</span>';
@@ -2692,6 +2835,53 @@ $('weekFilter').onchange = () => {
   S.weekFilter = parseInt($('weekFilter').value, 10) || 0;
   renderTimetable();
 };
+
+/* 抽屉课表的「周次胶囊」——与隐藏的 #weekFilter 保持同步 */
+function renderTTWeeks(weeks) {
+  const box = $('ttWeeks');
+  if (!box) return;
+  const maxW = weeks && weeks.size ? Math.max(...weeks) : 0;
+  const cur = S.weekFilter || 0;
+  const out = [`<button type="button" class="tt-wk${cur === 0 ? ' on' : ''}" data-w="0">全部</button>`];
+  for (let w = 1; w <= maxW; w++) {
+    out.push(`<button type="button" class="tt-wk${cur === w ? ' on' : ''}" data-w="${w}">${w}</button>`);
+  }
+  box.innerHTML = out.join('');
+}
+
+/* 周次胶囊 + 类别开关的事件绑定（只绑一次） */
+(function bindTimetableControls() {
+  const wbox = $('ttWeeks');
+  if (wbox && !wbox._bound) {
+    wbox._bound = true;
+    wbox.addEventListener('click', (ev) => {
+      const b = ev.target.closest('.tt-wk');
+      if (!b) return;
+      S.weekFilter = parseInt(b.dataset.w, 10) || 0;
+      const sel = $('weekFilter');
+      if (sel) sel.value = String(S.weekFilter);
+      renderTimetable();
+    });
+  }
+  const tbox = $('ttToggles');
+  if (tbox && !tbox._bound) {
+    tbox._bound = true;
+    tbox.addEventListener('click', (ev) => {
+      const btn = ev.target.closest('.tt-tg');
+      if (!btn) return;
+      if (!S.ttCats) S.ttCats = { won: true, selected: true, pending: true };
+      const k = btn.dataset.kind;
+      if (k === 'conflict') {
+        S.ttConflictOnly = !S.ttConflictOnly;
+        btn.classList.toggle('on', !!S.ttConflictOnly);
+      } else {
+        S.ttCats[k] = !S.ttCats[k];
+        btn.classList.toggle('on', !!S.ttCats[k]);
+      }
+      renderTimetable();
+    });
+  }
+})();
 
 // ---------- 冲突判定 ----------
 
@@ -3031,25 +3221,9 @@ function renderModeHint() {
       + '现在正在跑的是<strong>串行</strong>。';
     return;
   }
-  const rr = ($('optRetryMode') || {}).value === 'round_robin';
-  // ⭐ 把「单项次数上限」也写进来（2026-10-13）：它跟着模式走，
-  //    而清单里那一行显示的值必须与这里说的一致 —— 用户才有依据判断「够不够」。
-  // ⭐ 也把「未开放多长时间能发现开放」写进来：那正是重抓节拍，用户最关心的就是它。
-  el.innerHTML = rr
-    ? '<strong>轮流发送</strong>：每回合给清单里每一项各发一个请求，'
-      + '<strong>不等上一发回应</strong>就发下一项 —— 教务卡顿、某一发迟迟不回时，'
-      + '其余课程照样能先提交一遍，不会一起干等。<br>'
-      + `<span class="muted">单项最多尝试 <strong>${MAX_ATTEMPTS_RR}</strong> 次</span>；`
-      + `未开放时每 <strong>${NOT_OPEN_RETRY_WAIT_S} 秒</strong>重探一次，`
-      + `最多等 <strong>${notOpenGraceForMode('round_robin')} 秒</strong>（这段空转不计入次数）。<br>`
-      + '代价：开抢瞬间火力是摊开的（不是集中赌第一门）。'
-      + '若只押一门势在必得的课，用「串行」更划算。'
-    : '<strong>串行</strong>：第 1 项抢到（或判定失败）才轮到第 2 项，火力集中在最优先的课上。<br>'
-      + `<span class="muted">单项最多尝试 <strong>${MAX_ATTEMPTS}</strong> 次</span>；`
-      + `未开放时每 <strong>${NOT_OPEN_RETRY_WAIT_S} 秒</strong>重探一次，`
-      + `最多等 <strong>${notOpenGraceForMode('serial')} 秒</strong>。<br>`
-      + '⚠️ 但教务高峰很卡时，某一发请求迟迟不回来会把后面所有课一起冻住 —— '
-      + '这种情况下改用「轮流发送」。';
+  // 2026-12-13 用户要求：去掉「轮流发送 / 串行」这段冗长说明文字，只保留下拉选择本身。
+  el.innerHTML = '';
+  el.style.display = 'none';
 }
 
 /* 409（乐观锁冲突）的统一处理。返回 true 表示「已经处理掉了」。
@@ -3544,7 +3718,6 @@ $('btnClock').onclick = async () => {
   try {
     const c = await api('GET', '/api/clock?samples=6');
     S.clock = c;
-    renderClock(c);
     if (c.synced) {
       const dir = c.offset_ms >= 0 ? '慢' : '快';
       logLine(`时钟校准：本地钟比服务器${dir} ${Math.abs(c.offset_ms)}ms，` +
@@ -4062,6 +4235,247 @@ function throttleRefresh() {
   }, 600);
 }
 
+// ---------- 校园网自动登录（与抢课互不联系） ----------
+
+/* 只有一个入口：页脚里的「校园网自动登录」。打开后可以存学号/密码、开关开机自启、
+   手动测试一次。所有状态都来自 /api/net/*；这里不碰抢课的任何状态。
+   🔴 密码只写不读：输入框永远不回填，后端响应里也没有明文/密文。 */
+const NetUI = {
+  status: null,
+  timer: null,
+  dirty: false,     // 用户正在编辑时，轮询别把输入框覆盖掉
+  loaded: false,
+  toggling: false,  // 开机自启开关请求进行中，轮询别把勾选状态打回去
+};
+
+function setNetMsg(text, kind) {
+  const el = $('netMsg');
+  if (!el) return;
+  el.textContent = text || '';
+  el.className = 'net-status' + (kind ? ' ' + kind : '');
+}
+
+function netResultText(r) {
+  if (!r) return '';
+  const mark = r.ok ? '✓' : '✘';
+  let text = `${mark} ${r.at || ''} ${r.message || ''}`;
+  const extra = [];
+  if (r.ip) extra.push('IP ' + r.ip);
+  if (r.ssid) extra.push('WiFi ' + r.ssid);
+  if (extra.length) text += '（' + extra.join(' / ') + '）';
+  return text;
+}
+
+function renderNetStatus(st) {
+  NetUI.status = st;
+  const disabled = !st.enabled;
+  const disabledEl = $('netDisabled');
+  if (disabledEl) {
+    disabledEl.style.display = disabled ? 'block' : 'none';
+    disabledEl.textContent = disabled ? (st.reason || '此实例不支持校园网自动登录') : '';
+  }
+
+  const auto = st.autostart || {};
+  const check = $('netAutostart');
+  if (check && !NetUI.dirty && !NetUI.toggling) {
+    check.checked = !!auto.enabled;
+    check.disabled = disabled || !auto.available;
+  }
+
+  // 输入框只在「首次打开」和「保存成功」时回填，避免打断用户输入
+  if (!NetUI.dirty && !NetUI.loaded) {
+    const cfg = st.config || {};
+    const user = $('netUser');
+    if (user) user.value = cfg.username || '';
+    NetUI.loaded = true;
+  }
+
+  for (const id of ['netUser', 'netPass', 'netSave', 'netTest']) {
+    const el = $(id);
+    if (el) el.disabled = disabled;
+  }
+
+  const bits = [];
+  const cfg = st.config || {};
+  if (cfg.username) {
+    bits.push('已保存学号 ' + cfg.username +
+      (cfg.has_password ? ' · 密码已保存（不回显）' : ' · 尚未保存密码'));
+  } else {
+    bits.push('尚未保存校园网账号');
+  }
+  if (!auto.available) bits.push('开机自启不可用（仅支持 Windows）');
+  else if (auto.enabled && auto.path_ok === false) {
+    bits.push('⚠ 开机项指向的程序与当前不一致，勾选后点「保存」可修正');
+  } else {
+    bits.push(auto.enabled ? '开机自启已开启' : '开机自启未开启');
+  }
+  // 禁用原因已经显示在上面的黄色提示条里，底部不再重复一遍
+  setNetMsg(disabled ? '' : bits.join('；'), '');
+
+  const job = st.job || {};
+  const lastEl = $('netLast');
+  if (lastEl) {
+    if (job.running) {
+      lastEl.textContent = '正在认证，请稍候…';
+    } else {
+      const r = job.result || st.last;
+      lastEl.textContent = r ? ('最近一次：' + netResultText(r)) : '还没有认证记录。';
+    }
+    lastEl.className = 'net-status muted' + (job.running ? ' running' : '');
+  }
+}
+
+async function loadNetStatus() {
+  try {
+    const st = await api('GET', '/api/net/status');
+    renderNetStatus(st);
+    return st;
+  } catch (e) {
+    setNetMsg(e.message, 'err');
+    return null;
+  }
+}
+
+function stopNetPolling() {
+  if (NetUI.timer) {
+    clearInterval(NetUI.timer);
+    NetUI.timer = null;
+  }
+}
+
+/* 打开校园网面板。
+   · 预登录入口（登录门右上角）：把面板挪到 <body>，用模态方式弹出。
+   · 已登录的「校园网」页：面板内嵌在页面里显示（qkNetOpen）。
+   两种方式共用同一套 DOM 与 /api/net/* 接口。 */
+async function openNetDialog() {
+  const d = $('netDialog');
+  if (!d) return;
+  d.classList.add('as-modal');
+  if (d.parentElement !== document.body) document.body.appendChild(d);
+  if (d.getAttribute('open') !== null) d.removeAttribute('open');
+  if (!d.open) d.showModal();
+  NetUI.loaded = false;
+  NetUI.dirty = false;
+  const pass = $('netPass');
+  if (pass) pass.value = '';
+  setNetMsg('读取状态…', '');
+  await loadNetStatus();
+  stopNetPolling();
+  NetUI.timer = setInterval(() => {
+    if (!d.open) { stopNetPolling(); return; }
+    loadNetStatus();
+  }, 1500);
+}
+
+/* 侧栏「校园网」页内嵌模式：把面板放回页面、以普通卡片显示并轮询状态 */
+async function qkNetOpen() {
+  const d = $('netDialog');
+  if (!d) return;
+  d.classList.remove('as-modal');
+  const host = document.querySelector('.page[data-page="net"] .page-grid.single');
+  if (host && d.parentElement !== host) host.appendChild(d);
+  if (d.open) d.close();
+  d.setAttribute('open', '');
+  NetUI.loaded = false;
+  NetUI.dirty = false;
+  const pass = $('netPass');
+  if (pass) pass.value = '';
+  setNetMsg('读取状态…', '');
+  await loadNetStatus();
+  stopNetPolling();
+  NetUI.timer = setInterval(() => {
+    const dd = $('netDialog');
+    if (!dd || !dd.open || !dd.closest('.page.active')) { stopNetPolling(); return; }
+    loadNetStatus();
+  }, 1500);
+}
+window.qkNetOpen = qkNetOpen;
+
+/* 开机自启开关立即生效（不靠「保存」）：
+   取消勾选 = 立刻删除 HKCU Run 里本工具那一条 —— 没勾开机项，
+   开机就不会有任何与校园网有关的进程。开启需要已有保存的密码。 */
+async function setNetAutostart(enabled) {
+  const check = $('netAutostart');
+  NetUI.toggling = true;
+  if (check) check.disabled = true;
+  setNetMsg(enabled ? '正在写入开机启动项…' : '正在删除开机启动项…', '');
+  try {
+    const st = await api('POST', '/api/net/autostart', { enabled });
+    renderNetStatus(st);
+    setNetMsg(enabled
+      ? '开机自启已开启。'
+      : '开机自启已关闭：系统里不再保留任何相关启动项。', 'ok');
+  } catch (e) {
+    if (check) check.checked = !enabled;
+    setNetMsg(e.message, 'err');
+  } finally {
+    NetUI.toggling = false;
+    if (check) {
+      const auto = (NetUI.status && NetUI.status.autostart) || {};
+      check.disabled = !NetUI.status || !NetUI.status.enabled || auto.available === false;
+    }
+  }
+}
+
+async function saveNetConfig() {
+  const user = $('netUser');
+  const pass = $('netPass');
+  const check = $('netAutostart');
+  const body = {
+    username: user ? user.value.trim() : '',
+    autostart: !!(check && check.checked),
+  };
+  if (pass && pass.value) body.password = pass.value;
+  setNetMsg('保存中…', '');
+  try {
+    const st = await api('POST', '/api/net/config', body);
+    if (pass) pass.value = '';
+    NetUI.dirty = false;
+    NetUI.loaded = false;
+    renderNetStatus(st);
+    setNetMsg('已保存。', 'ok');
+  } catch (e) {
+    setNetMsg(e.message, 'err');
+  }
+}
+
+async function testNetOnce() {
+  setNetMsg('正在认证…', '');
+  try {
+    await api('POST', '/api/net/test');
+    await loadNetStatus();
+  } catch (e) {
+    setNetMsg(e.message, 'err');
+  }
+}
+
+(function initNetDialog() {
+  const d = $('netDialog');
+  if (!d) return;
+  // 仅模态模式（预登录入口）下，关闭 / 点遮罩才结束轮询并关闭
+  d.addEventListener('close', stopNetPolling);
+  d.addEventListener('click', (e) => { if (e.target === d && d.classList.contains('as-modal')) d.close(); });
+  for (const id of ['netUser', 'netPass']) {
+    const el = $(id);
+    if (el) el.addEventListener('input', () => { NetUI.dirty = true; });
+  }
+  const check = $('netAutostart');
+  if (check) check.addEventListener('change', () => { setNetAutostart(check.checked); });
+  const close = $('netClose');
+  if (close) close.onclick = () => d.close();
+  const save = $('netSave');
+  if (save) save.onclick = saveNetConfig;
+  const test = $('netTest');
+  if (test) test.onclick = testNetOnce;
+
+  document.addEventListener('click', (e) => {
+    const t = e.target && e.target.closest ? e.target.closest('[data-net-open]') : null;
+    if (!t) return;
+    e.preventDefault();
+    openNetDialog();
+  });
+})();
+
 // ---------- 初始化 ----------
 
 /* ⭐ 把版本号与页脚填进页面（2026-10-02）。
@@ -4069,6 +4483,18 @@ function throttleRefresh() {
    只读上面那三个常量 —— 改版本号只改 `APP_VERSION` 一处。 */
 function fillVersionFooter() {
   document.querySelectorAll('[data-ver]').forEach((el) => { el.textContent = APP_VERSION; });
+  // 每页最下面各放一份页脚（随内容滚动、不固定）
+  document.querySelectorAll('.page').forEach((pg) => {
+    if (!pg.querySelector(':scope > .page-footer')) {
+      const f = document.createElement('footer');
+      f.className = 'page-footer';
+      const d = document.createElement('div');
+      d.className = 'site-footer';
+      d.setAttribute('data-footer', '');
+      f.appendChild(d);
+      pg.appendChild(f);
+    }
+  });
   const html =
     '<div class="sf-line">南苑抢课助手 <b>' + esc(APP_VERSION) + '</b>' +
     '<span class="sf-sep">·</span>' + esc(SCHOOL_SYS) + '</div>' +
@@ -4079,6 +4505,8 @@ function fillVersionFooter() {
 (async function init() {
   fillVersionFooter();       // 纯本地、无网络，先填上免得闪一下空白
   logLine('界面就绪。请输入学号和密码登录。', 'info');
+  const bRoster = $('btnRosterStats');
+  if (bRoster) bRoster.onclick = function () { loadRosterStats(true); };
   // ⭐ 访问口令是**第一道门**：先确保口令校验通过，再进登录门。
   // 不需要口令时 ensureAccess 会立即放行；需要时它会弹访问码层，等用户输对。
   await ensureAccess();
@@ -4114,6 +4542,8 @@ function fillVersionFooter() {
     // 学业情况统计是**只读、无缓存**的，刷新页面后要重新拉一次，否则会「丢失」
     // （它不像已选课程那样有后端缓存兜底）。数据量小，不拖慢抢课。
     await loadAcademic();
+    // 学分统计（选课名单）：只读，后台补一次，不阻塞首屏与抢课
+    loadRosterStats(false);
   }
   // 兜底轮询（**不含**已选课程，避免拖慢抢课）。
   // `maybeCheckSession` 搭这趟车：每 3 秒问一次内存快照，但每 ~45 秒才真的

@@ -25,3 +25,13 @@
 | `2026-09-30-retake/` | 重修报名期抓包（index/menu/display/phase_diff） |
 
 抓包工具：`tests/capture_open_period.py`（全只读）。
+
+## academic.json —— 学业情况统计（模块 N551247）
+
+选课抓包不覆盖「学生学业情况统计查询」，所以单独放一份 `academic.json`，`mock_server.py`
+启动时若发现它会优先回放，让「学业情况」页面离线也能出数。
+
+- 形状对齐真实教务：`{"kcxzList":[{KCXZMC,KCXZDM,XXXF,RN}], "items":[学生行...], "totalCount":N}`
+  （`client.query_academic()` 直接解析这两个接口的原始响应，不额外转换）。
+- **已脱敏**：`XH` / `XH_ID` → `2000000000`，`XM` → `某学生`；其余学院/专业/班级等保形。
+- 2026-12-10 从真实教务抓取后生成；换学校/换学期重新抓时同样先脱敏再覆盖。

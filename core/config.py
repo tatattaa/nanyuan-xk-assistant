@@ -19,11 +19,13 @@ from pathlib import Path
 
 GNMKDM_XK = "N253512"  # 自主选课功能码（三家一致 + 我校实测）
 GNMKDM_XYQK = "N551247"  # 学生学业情况统计查询功能码（2026-10-01 menu 实测）
+GNMKDM_ROSTER = "N255010"  # 选课名单查询功能码（2026-12-23 menu 实测）
 
 # 登录相关
 PATH_LOGIN_PAGE = "xtgl/login_slogin.html"
 PATH_PUBLIC_KEY = "xtgl/login_getPublicKey.html"
 PATH_INDEX_MENU = "xtgl/index_initMenu.html"
+PATH_INDEX_USERINFO = "xtgl/index_cxYhxxIndex.html"  # 教务首页右侧用户信息片段（contain 姓名）
 PATH_LOGOUT = "logout"  # 退出登录（2026-10-01 CDP 实测：GET /jwglxt/logout?t=<ts>&login_type=）
 
 # 选课主链路（我校实测存在）
@@ -39,6 +41,9 @@ PATH_CANCEL = "xsxk/zzxkyzb_tuikBcZzxkYzb.html"  # 退课（2026-09-29 实录确
 # 学生学业情况统计查询（2026-10-01 menu 实测，功能码 N551247）
 PATH_XYQK_KCXZ = "xyyjgl/xyyj_cxJhyqKcxzList.html"        # 课程性质要求学分列表
 PATH_XYQK_QUERY = "xyyjgl/xyyj_cxXsxyqkglIndex.html"      # 学业情况主查询（?doType=query）
+
+# 选课名单查询（2026-12-23 menu 实测，功能码 N255010；信息查询 → 选课名单查询）
+PATH_ROSTER_INDEX = "xkcx/xkmdcx_cxXkmdcxIndex.html"      # 选课名单查询主页面 / 查询接口
 
 
 # ---------------------------------------------------------------------------

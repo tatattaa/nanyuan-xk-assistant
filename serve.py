@@ -668,12 +668,28 @@ def main() -> int:
         help="访问口令：打开页面先输口令才能进入（防同网段他人访问）。"
         "不传则 --lan 时自动生成随机口令并打印在横幅；传 none 则关闭口令校验。",
     )
+    p.add_argument(
+        "--net-check",
+        action="store_true",
+        help="校园网开机认证：只尝试认证一次门户后退出，不启动界面、不占端口。",
+    )
     p.add_argument("--verbose", "-v", action="store_true", help="打印调试日志")
     a = p.parse_args()
 
     if a.real and a.mock:
         print("✗ --real 与 --mock 互斥，二选一")
         return 2
+    if a.net_check and a.mock:
+        print("✗ --net-check 与 --mock 互斥")
+        return 2
+
+    # -- 校园网开机认证：一次性任务，**必须**跑在单实例锁之前 ----------------
+    # 开机自启的那条命令就是这个；它不能去抢 8720 的实例锁、不能起 uvicorn/托盘/
+    # 浏览器，否则会和用户手动打开的界面互相「已经在跑了」。
+    if a.net_check:
+        from net.boot import run as net_boot_run
+
+        return net_boot_run(_app_root())
 
     # -- 单实例：同一端口只准一个进程（2026-10-12 用户需求）------------------
     # 重复双击 exe 时不要再起第二个（会去抢端口、再开一遍浏览器、多一个托盘图标），
@@ -716,6 +732,19 @@ def main() -> int:
     _sd = pick_state_dir(a.port, bool(a.mock))
     if _sd is not None:
         os.environ["XK_STATE_DIR"] = str(_sd)
+
+    # -- 校园网自动登录：只允许主实例（8720 真实模式）操作开机自启 ----------
+    # 隔离实例 / 模拟模式若也能改注册表，跑一次 smoke 就可能把用户真实的开机项
+    # 改到别的端口上。这里只是「告诉 net 包能不能用」，抢课逻辑完全不受影响。
+    from net import config as net_config  # noqa: E402
+
+    if a.mock:
+        _net_reason = "模拟模式不会去碰真实校园网"
+    elif a.port != MAIN_PORT:
+        _net_reason = f"隔离实例（端口 {a.port}）不启用校园网自动登录，请在 {MAIN_PORT} 主实例里设置"
+    else:
+        _net_reason = ""
+    net_config.configure(_app_root(), enabled=not _net_reason, reason=_net_reason)
 
     from ui.app import create_app  # noqa: E402  —— 依赖上面的 XK_STATE_DIR
     from ui.state import RUNTIME, plan_path  # noqa: E402

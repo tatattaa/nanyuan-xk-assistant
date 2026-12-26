@@ -36,6 +36,14 @@ from engine.runner import GrabbingRunner
 
 logger = logging.getLogger("xk.state")
 
+# 常见复姓：头像只显示「姓」时，复姓要取两个字（欧阳/司马…），其余取首字。
+_COMPOUND_SURNAMES = {
+    "欧阳", "司马", "上官", "诸葛", "东方", "皇甫", "尉迟", "公孙",
+    "慕容", "长孙", "宇文", "司徒", "司空", "夏侯", "令狐", "钟离",
+    "闾丘", "子车", "端木", "拓跋", "南宫", "西门", "独孤", "轩辕",
+    "公良", "乐正", "壤驷", "漆雕",
+}
+
 
 # ---------------------------------------------------------------------------
 # 清单乐观锁
@@ -849,6 +857,29 @@ class Runtime:
             return "expired"
         return "ok" if sess.verified_at else "unverified"
 
+    def student_info(self) -> dict:
+        """学生姓名（侧边栏头像用它显示「姓」）。
+
+        值来自教务页面隐藏域 `xm`（见 `ZfClient.fetch_student_name`）。取不到就返回空，
+        前端会退回显示占位符 —— 头像属于锦上添花，任何异常都不能影响主流程。
+        """
+        sess = self._session
+        name = (getattr(sess.client, "student_name", "") or "").strip() if sess else ""
+        # 仅在已 init 且还没有名字时才主动去教务首页取；限频 30s，避免反复打教务。
+        if sess and not name and sess.inited:
+            now = time.time()
+            if now - getattr(self, "_student_try_at", 0.0) > 30:
+                self._student_try_at = now
+                try:
+                    name = (sess.client.fetch_student_name() or "").strip()
+                except Exception:
+                    name = ""
+        # 复姓取两字（欧阳/司马…），其余取首字；空名返回空串。
+        surname = ""
+        if name:
+            surname = name[:2] if name[:2] in _COMPOUND_SURNAMES else name[:1]
+        return {"name": name, "surname": surname}
+
     # -- 在线检测（浏览器页面是否还开着）------------------------------------
     #
     # 机制：前端页面对 `/api/presence` 持有一条 SSE 长连接。页面关闭（含整个浏览器
@@ -1625,6 +1656,8 @@ class Runtime:
                 # 已确认失效时的原因（给界面显示，别只说一句「失效了」）
                 "session_invalid_msg": (sess.invalid_msg if sess and sess.invalid else ""),
                 "source": sess.credential.source if sess else None,
+                # 学生姓名/姓（侧边栏头像用）：来自教务页面隐藏域 xm
+                "student": self.student_info(),
                 "inited": bool(sess and sess.inited),
                 "is_open": bool(sess and sess.is_open),
                 "running": self.running,

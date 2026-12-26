@@ -33,6 +33,8 @@ from core.config import (
     PATH_CLASS_INFO,
     PATH_CONFLICT,
     PATH_COURSE_LIST,
+    PATH_INDEX_MENU,
+    PATH_INDEX_USERINFO,
     PATH_SELECTED,
     PATH_SUBMIT,
     PATH_XK_DISPLAY,
@@ -272,6 +274,9 @@ class ZfClient:
         # 0 = 从没抓过。用途见 `store_age_s`：引擎要据此判断手里的
         # xkkz_id / do_jxb_id 是不是已经「超龄」，该重抓了。
         self.store_at: float = 0.0
+        # 学生姓名（教务页面隐藏域 xm）。首次 init 时顺手取到；取不到再用
+        # fetch_student_name() 主动打一趟教务首页。给侧边栏头像显示「姓」用。
+        self.student_name: str = ""
 
     # -- 生命周期 -----------------------------------------------------------
 
@@ -330,6 +335,11 @@ class ZfClient:
         self.store_at = time.monotonic()
         # Index 页那份单独留档（见 __init__ 注释：Display 会把这些字段抹成空串）
         self.index_store.update(hidden1)
+        # 顺手取学生姓名：Index/教务首页都有 `<input type="hidden" name="xm" value="张三"/>`。
+        # 只在第一次拿到时写入，避免未开放期页面缺字段时把已有姓名冲掉。
+        _xm = (hidden1.get("xm") or "").strip()
+        if _xm:
+            self.student_name = _xm
         logger.info("init 步骤1：抽到 %d 个隐藏域", len(hidden1))
 
         # 解析课程类别 Tab（每个 Tab 带独立的 xkkz_id + xkkz_xh 加密串）。
@@ -386,6 +396,73 @@ class ZfClient:
         self.store["_open"] = "1"
         self._inited = True
         return self.store
+
+    def fetch_student_name(self) -> str:
+        """取学生姓名（教务页面隐藏域 `xm`），用于侧边栏头像显示「姓」。
+
+        顺序：
+          1. 已缓存（init 时顺手取到的）直接用，零请求；
+          2. 打「教务首页用户信息片段」`xtgl/index_cxYhxxIndex.html`（首页 #yhxxIndex
+             就是它 Ajax 载入的），从 HTML 里的姓名节点/隐藏域取；
+          3. 打「教务首页」`xtgl/index_initMenu.html`，再取一次隐藏域 xm；
+          4. 回退到 init 抓过的 Index/Display 隐藏域快照；
+          5. 最后回退「学业情况」查询的 students[0].XM（同一登录态的真实教务数据）。
+        任何一步失败都不抛异常（头像只是锦上添花，不能拖垮主流程）。
+        """
+        if self.student_name:
+            return self.student_name
+
+        def _pick(text: str) -> str:
+            """从一段 HTML 里尽量抠出姓名。"""
+            for src in (parse_hidden_inputs(text), parse_id_values(text)):
+                v = (src.get("xm") or "").strip()
+                if v:
+                    return v
+            # 用户信息片段常见写法：<div>姓名：</div><div>张三</div> / 姓名：张三
+            patterns = (
+                r'姓\s*名[：:\s]*</[^>]+>\s*<[^>]*>\s*([\u4e00-\u9fa5·]{2,10})',
+                r'姓\s*名[：:\s]*([\u4e00-\u9fa5·]{2,10})',
+                r'id="xm"[^>]*value="([^"]{1,20})"',
+                r'name="xm"[^>]*value="([^"]{1,20})"',
+                r'class="[^"]*\bxm\b[^"]*"[^>]*>([\u4e00-\u9fa5·]{2,10})<',
+            )
+            for pat in patterns:
+                m = re.search(pat, text)
+                if m:
+                    v = m.group(1).strip()
+                    if v and v not in ("姓名", "学生姓名", "姓  名"):
+                        return v
+            return ""
+
+        for path, suffix in ((PATH_INDEX_USERINFO, "?xt=jw"), (PATH_INDEX_MENU, "")):
+            try:
+                url = self.school.url(path, with_gnmkdm=False, with_layout=False) + suffix
+                r = self.http.get(url, expect_states=(FailureKind.NOT_OPEN,), timeout=TIMEOUT_QUICK)
+                xm = _pick(r.text)
+                if xm:
+                    self.student_name = xm
+                    return xm
+            except Exception as e:  # noqa: BLE001 - 取名字失败不该影响任何功能
+                logger.debug("fetch_student_name 请求 %s 失败：%s", path, e)
+
+        for src in (self.index_store, self.store):
+            xm = (src.get("xm") or "").strip()
+            if xm:
+                self.student_name = xm
+                return xm
+
+        # 最后兜底：学业情况查询里带学生基础信息（含 XM）。真实教务首页在
+        # 「非选课阶段」时只有学号、没有姓名，这条兜底保证头像不会空着。
+        try:
+            ac = self.query_academic()
+            for row in ac.get("students") or []:
+                xm = (row.get("XM") or "").strip()
+                if xm:
+                    self.student_name = xm
+                    return xm
+        except Exception as e:  # noqa: BLE001
+            logger.debug("fetch_student_name 回退学业情况失败：%s", e)
+        return ""
 
     def ping(self) -> dict:
         """轻量探活：**只发一个 GET**，确认登录态（Cookie）还有效；顺带读一眼是否已开放。
@@ -960,39 +1037,176 @@ class ZfClient:
         返回结构（规整后，供 ui 层下发）：
             {"kcxz": [{name, code, rn, require}], "students": [student_row...]}
         """
+        import hashlib
+        import json
+        from pathlib import Path
+
         base = self.school
         kcxz_url = base.url(PATH_XYQK_KCXZ, gnmkdm=base.gnmkdm_xyqk)
         query_url = base.url(PATH_XYQK_QUERY, gnmkdm=base.gnmkdm_xyqk) + "&doType=query"
 
+        # 教务「未开放 / 无权限 / 功能关闭」时常见的页面文案。
+        # 命中这些 → 与「返回了合法 JSON 但 0 条数据」明确区分开。
+        UNOPENED_KW = (
+            "未开放", "暂未开放", "功能未开放", "系统未开放", "尚未开放",
+            "无权限", "没有权限", "无权访问", "未授权", "禁止访问",
+            "该功能暂未", "模块未", "无权使用", "不开放",
+        )
+
+        probes: list[dict] = []
+
+        def _probe(url: str, label: str):
+            """问一次，把「状态/是否 JSON/HTML 摘要/错误类型」都记下来。
+
+            关键：NOT_OPEN / MAINTENANCE 用 expect_states 放行，让原始页面留下来当特征，
+            而不是被 http 层抛成异常后只剩一句 message（那样就分不清「未开放」和「维护」）。
+            """
+            info: dict = {"label": label, "url": url}
+            try:
+                r = self.http.post(
+                    url, {},
+                    timeout=TIMEOUT_NORMAL,
+                    expect_states=(FailureKind.NOT_OPEN, FailureKind.MAINTENANCE),
+                )
+                info["status"] = r.status
+                info["location"] = getattr(r, "location", None)
+                d = r.json_or_none()
+                if isinstance(d, dict):
+                    info["json"] = True
+                    info["keys"] = sorted(map(str, d.keys()))[:16]
+                else:
+                    info["json"] = False
+                    txt = r.text or ""
+                    info["html_len"] = len(txt)
+                    info["snippet"] = txt[:400]
+                probes.append(info)
+                return d, info
+            except XKError as e:
+                info["error_kind"] = e.kind.value
+                info["error"] = str(e)
+                info["snippet"] = (e.raw or "")[:400]
+                probes.append(info)
+                return None, info
+            except Exception as e:  # 网络层以外的意外
+                info["error_kind"] = "exception"
+                info["error"] = str(e)
+                probes.append(info)
+                return None, info
+
+        d1, i1 = _probe(kcxz_url, "kcxz")
+        d2, i2 = _probe(query_url, "students")
+
         kcxz: list[dict] = []
-        try:
-            r1 = self.http.post(kcxz_url, {}, timeout=TIMEOUT_NORMAL)
-            d1 = r1.json_or_none()
-            if isinstance(d1, dict) and isinstance(d1.get("kcxzList"), list):
-                kcxz = [
-                    {
-                        "name": (it.get("KCXZMC") or "").strip(),
-                        "code": (it.get("KCXZDM") or "").strip(),
-                        "rn": int(it.get("RN") or 0),
-                        "require": it.get("XXXF"),
-                    }
-                    for it in d1["kcxzList"]
-                ]
-                logger.info("学业情况：解析到 %d 个课程性质", len(kcxz))
-        except Exception as e:  # 课程性质列表失败不致命，主查询仍可给基础信息
-            logger.warning("学业情况：课程性质列表读取失败 %s", e)
+        if isinstance(d1, dict) and isinstance(d1.get("kcxzList"), list):
+            kcxz = [
+                {
+                    "name": (it.get("KCXZMC") or "").strip(),
+                    "code": (it.get("KCXZDM") or "").strip(),
+                    "rn": int(it.get("RN") or 0),
+                    "require": it.get("XXXF"),
+                }
+                for it in d1["kcxzList"]
+            ]
+            logger.info("学业情况：解析到 %d 个课程性质", len(kcxz))
 
         students: list[dict] = []
-        try:
-            r2 = self.http.post(query_url, {}, timeout=TIMEOUT_NORMAL)
-            d2 = r2.json_or_none()
-            if isinstance(d2, dict) and isinstance(d2.get("items"), list):
-                students = d2["items"]
-                logger.info("学业情况：查询到 %d 名学生", len(students))
-        except Exception as e:
-            logger.warning("学业情况：主查询失败 %s", e)
+        if isinstance(d2, dict) and isinstance(d2.get("items"), list):
+            students = d2["items"]
+            logger.info("学业情况：查询到 %d 名学生", len(students))
 
-        return {"kcxz": kcxz, "students": students}
+        # ---- 判定状态：区分 正常 / 空数据 / 教务未开放 / 登录失效 / 网络 / 其他异常 ----
+        def _unopened(p: dict, d) -> bool:
+            snip = p.get("snippet") or ""
+            if any(k in snip for k in UNOPENED_KW):
+                return True
+            if d is not None:
+                if isinstance(d, dict) and not (
+                    isinstance(d.get("kcxzList"), list) or isinstance(d.get("items"), list)
+                ):
+                    # 合法 JSON、但结构不是预期且带 msg/error/code 之类 → 多半是「未开放/无权限」回执
+                    if any(k in d for k in ("msg", "message", "error", "errorMsg", "code", "success", "result")):
+                        return True
+                return False
+            # d is None：没拿到 JSON
+            if p.get("error_kind") in ("not_open", "maintenance", "unknown", "context_invalid"):
+                return True
+            if isinstance(p.get("status"), int) and p["status"] >= 400:
+                return True
+            # 200 却不是 JSON：这个 JSON 接口本来只该吐 JSON，吐出 HTML 说明模块没在供数据
+            if p.get("status") == 200 and p.get("json") is False:
+                return True
+            return False
+
+        kinds = [p.get("error_kind") for p in probes]
+        # 判定「学业统计明细缺失」：教务这个模块有时只回学生汇总行，
+        # 课程性质分项列表是空的 —— 前端只能渲染出一张没有列的空表，
+        # 属于「教务未开放学业数据」，不能当正常数据显示。
+        if any(k == "session_expired" for k in kinds):
+            status, reason = "auth", "session_expired"
+        elif any(k == "network" for k in kinds):
+            status, reason = "network", "network"
+        elif _unopened(i1, d1) or _unopened(i2, d2):
+            status, reason = "unopened", "probe_unopened"
+        elif students and not kcxz:
+            status, reason = "unopened", "kcxz_empty"
+        elif students:
+            status, reason = "ok", "ok"
+        elif isinstance(d2, dict) and isinstance(d2.get("items"), list):
+            status, reason = "empty", "empty"
+        elif kcxz:
+            status, reason = "empty", "empty"
+        else:
+            status, reason = "error", "error"
+
+        # ---- 特征记录：把「这次」与「之前」落成可对比的指纹 ----
+        # 指纹要能区分「空数据 / 未开放 / 登录失效 / 网络 / 维护」，所以把 status、是否 JSON、
+        # 顶层 keys、error_kind 一起算进去——只算 snippet 的话「空」和「网络」会撞成同一个指纹。
+        def _sig_line(p: dict) -> str:
+            parts = [str(p.get("label", ""))]
+            if "status" in p:
+                parts.append("status=" + str(p.get("status")))
+            if "json" in p:
+                parts.append("json=" + str(p.get("json")))
+            if p.get("keys"):
+                parts.append("keys=" + ",".join(map(str, p["keys"])))
+            if p.get("error_kind"):
+                parts.append("err=" + str(p.get("error_kind")))
+            if p.get("snippet"):
+                parts.append(str(p.get("snippet")))
+            return "|".join(parts)
+
+        raw_snip = "\n".join(_sig_line(p) for p in probes)
+        fingerprint = hashlib.sha1(raw_snip.encode("utf-8", "ignore")).hexdigest()[:16]
+        signature = {
+            "status": status,
+            "reason": reason,
+            "fingerprint": fingerprint,
+            "kcxz_count": len(kcxz),
+            "student_count": len(students),
+            "probes": probes,
+        }
+        try:
+            root = Path(__file__).resolve().parents[1]
+            sdir = root / "state"
+            sdir.mkdir(parents=True, exist_ok=True)
+            (sdir / "academic_signature.json").write_text(
+                json.dumps(
+                    dict(signature, checked_at=time.strftime("%Y-%m-%d %H:%M:%S")),
+                    ensure_ascii=False, indent=2,
+                ),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+        if status in ("unopened", "auth", "network", "error"):
+            logger.warning(
+                "学业情况状态=%s 特征=%s 依据=%s",
+                status, fingerprint, json.dumps(probes, ensure_ascii=False)[:500],
+            )
+        else:
+            logger.info("学业情况状态=%s 课程性质%d 学生%d", status, len(kcxz), len(students))
+
+        return {"kcxz": kcxz, "students": students, "status": status, "signature": signature}
 
     # -------------------------------------------------------------------
     # 核心函数 4 / 4：submit

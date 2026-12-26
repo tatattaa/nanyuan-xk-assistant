@@ -1,0 +1,589 @@
+/* ============================================================================
+   Liquid Glass 皮肤（液态玻璃）· 性能优化版
+   ----------------------------------------------------------------------------
+   参考：rdev/liquid-glass-react（7,023★，Apple's Liquid Glass，MIT）。
+   原库是 React 组件，这里用零依赖 CSS/JS 还原其观感（磨砂 + 高光 + 湿边 + 指针
+   镜面光），并针对性能做了取舍：
+
+   性能策略（关键）：
+   1) 背景「液体光斑」默认静止 —— 动画背景会让每一块 backdrop 磨砂逐帧重算，
+      这是最大的开销，默认关闭；需要时给 <html> 加 data-lg-fx="full" 再开。
+   2) backdrop-filter 只保留在少量「常驻/浮层」上（顶栏、课表抽屉、弹窗、登录卡），
+      卡片/按钮/胶囊/输入框改用「半透明渐变 + 描边高光」模拟玻璃，不做实时模糊
+      —— 面板多、又在滚动容器里，逐个 blur 最贵。
+   3) 去掉 SVG feTurbulence 折射（湍流滤镜非常吃 GPU）。
+   4) 指针镜面光用 requestAnimationFrame 合帧，只改当前悬停卡片。
+
+   加载顺序：style.css → shell.css → glass.css
+   ========================================================================== */
+
+:root {
+  --lg-edge: rgba(255, 255, 255, .72);
+  --lg-shadow: 0 14px 38px rgba(16, 24, 40, .13), 0 3px 10px rgba(16, 24, 40, .07);
+  --lg-inner: inset 0 1px 0 rgba(255, 255, 255, .9),
+              inset 0 0 0 1px rgba(255, 255, 255, .30),
+              inset 0 -10px 22px rgba(255, 255, 255, .10);
+  --lg-ease: cubic-bezier(.22, 1, .36, 1);
+}
+
+/* ---------- 液体背景（默认静止） ---------- */
+html { background: #eef2fb; }
+body { background: transparent !important; }
+body::before {
+  content: "";
+  position: fixed;
+  inset: -6vh -4vw;
+  z-index: 0;
+  pointer-events: none;
+  /* 背景 v2：极光青蓝（替换原粉紫橘配色） */
+  background:
+    radial-gradient(42% 54% at 10% 12%, rgba(84, 168, 255, .55), transparent 60%),
+    radial-gradient(40% 50% at 92% 8%, rgba(126, 231, 255, .46), transparent 62%),
+    radial-gradient(52% 60% at 82% 88%, rgba(122, 220, 180, .44), transparent 62%),
+    radial-gradient(44% 54% at 14% 92%, rgba(140, 150, 255, .42), transparent 62%),
+    radial-gradient(40% 46% at 50% 44%, rgba(90, 200, 235, .28), transparent 64%),
+    linear-gradient(135deg, #eaf4fb, #e6f0f9 55%, #eef0fb);
+  filter: saturate(110%);
+}
+/* 只有显式开启「全效」才动背景 */
+html[data-lg-fx="full"] body::before {
+  animation: lg-drift 26s var(--lg-ease) infinite alternate;
+  will-change: transform;
+}
+@keyframes lg-drift {
+  0%   { transform: translate3d(0, 0, 0) scale(1.00); }
+  50%  { transform: translate3d(-2.2%, 2%, 0) scale(1.05); }
+  100% { transform: translate3d(2.2%, -2%, 0) scale(1.03); }
+}
+@media (prefers-reduced-motion: reduce) { html[data-lg-fx="full"] body::before { animation: none; } }
+
+.app-shell { position: relative; z-index: 1; }
+.app-shell,
+.shell-body,
+.content,
+#content,
+.main,
+.page {
+  background: transparent !important;
+}
+
+/* ---------- 卡片：无实时模糊，用渐变+描边做玻璃感（主要省 GPU） ---------- */
+.card {
+  position: relative;
+  border-radius: 16px !important;
+  background: linear-gradient(155deg, rgba(255, 255, 255, .74), rgba(255, 255, 255, .50)) !important;
+  border: 1px solid var(--lg-edge) !important;
+  box-shadow: var(--lg-shadow), var(--lg-inner) !important;
+}
+/* 跟随指针的镜面高光（只重绘当前卡片） */
+.card::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  background: radial-gradient(240px 180px at var(--lg-mx, 50%) var(--lg-my, -30%),
+              rgba(255, 255, 255, .5), rgba(255, 255, 255, 0) 70%);
+  opacity: 0;
+  transition: opacity .28s var(--lg-ease);
+  z-index: 0;
+}
+.card:hover::before { opacity: 1; }
+/* 湿边渐变描边 */
+.card::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  padding: 1px;
+  background: linear-gradient(130deg,
+    rgba(255, 255, 255, .95), rgba(255, 255, 255, .08) 34%,
+    rgba(255, 255, 255, .05) 62%, rgba(255, 255, 255, .70));
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  opacity: .6;
+  z-index: 2;
+}
+.card > * { position: relative; z-index: 1; }
+.card > header {
+  background: linear-gradient(180deg, rgba(255, 255, 255, .5), rgba(255, 255, 255, .14)) !important;
+  border-bottom: 1px solid rgba(255, 255, 255, .5) !important;
+}
+/* 大版块卡片：悬停只做轻微阴影/高光，不做位置位移，避免鼠标移入时跳动 */
+.card:hover {
+  transform: none !important;
+  transition: box-shadow .28s var(--lg-ease);
+  box-shadow: 0 22px 50px rgba(16, 24, 40, .18), var(--lg-inner) !important;
+}
+
+/* ---------- 顶栏：唯一保留实时模糊的常驻条（面积小） ---------- */
+.app-shell .topbar {
+  background: linear-gradient(180deg, rgba(255, 255, 255, .76), rgba(255, 255, 255, .46)) !important;
+  border-bottom: 1px solid rgba(255, 255, 255, .6) !important;
+  box-shadow: 0 8px 28px rgba(16, 24, 40, .08);
+  -webkit-backdrop-filter: blur(14px) saturate(150%);
+  backdrop-filter: blur(14px) saturate(150%);
+}
+
+/* 滚动下行时顶栏上收隐藏（带过渡），回到顶部/上行时滑出 */
+.app-shell .topbar {
+  overflow: hidden;
+  transition: margin-top .32s cubic-bezier(.22, 1, .36, 1),
+              opacity .26s ease,
+              box-shadow .3s ease;
+  will-change: margin-top, opacity;
+}
+.app-shell .topbar.tb-collapsed {
+  margin-top: calc(-1 * var(--tb-h, 58px));
+  opacity: 0;
+  pointer-events: none;
+  box-shadow: none;
+}
+:root { --tb-h: 58px; }
+
+/* ---------- 侧边导航：深色半透明，不做实时模糊 ---------- */
+#sidebar,
+.sidebar {
+  background: linear-gradient(180deg, rgba(30, 38, 54, .66), rgba(22, 29, 42, .54)) !important;
+  border-right: 1px solid rgba(255, 255, 255, .10) !important;
+  box-shadow: inset -1px 0 0 rgba(255, 255, 255, .06);
+}
+
+/* ---------- 胶囊 / 按钮 / 图标按钮（半透明渐变，不做 blur） ---------- */
+.pill {
+  background: rgba(255, 255, 255, .55) !important;
+  border: 1px solid rgba(255, 255, 255, .72) !important;
+  border-radius: 999px !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .85), 0 2px 6px rgba(16, 24, 40, .06);
+}
+/* ---------- 统一按钮风格 ---------- */
+/* 基础形状/材质：所有按钮一致（非强制，语义色 / 选择态可覆盖） */
+button {
+  font-family: inherit;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, .8);
+  background: linear-gradient(180deg, rgba(255, 255, 255, .85), rgba(255, 255, 255, .55));
+  color: var(--text);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .9), 0 2px 6px rgba(16, 24, 40, .08);
+  transition: transform .16s var(--lg-ease), box-shadow .16s var(--lg-ease), background .16s, border-color .16s, color .16s;
+}
+/* 小按钮 / 图标按钮：统一材质与圆角（尺寸保留各自规则） */
+.tiny,
+.icon-btn,
+.btn {
+  border-radius: 10px !important;
+  border: 1px solid rgba(255, 255, 255, .8) !important;
+  background: linear-gradient(180deg, rgba(255, 255, 255, .85), rgba(255, 255, 255, .55)) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .9), 0 2px 6px rgba(16, 24, 40, .08) !important;
+  transition: transform .16s var(--lg-ease), box-shadow .16s var(--lg-ease), background .16s, border-color .16s, color .16s;
+}
+/* 交互态 */
+button:hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .95), 0 8px 20px rgba(16, 24, 40, .14);
+}
+button:active:not(:disabled) { transform: translateY(0) scale(.99); }
+button:focus-visible { outline: 2px solid rgba(47, 107, 255, .45); outline-offset: 1px; }
+button:disabled { opacity: .45; cursor: not-allowed; box-shadow: none !important; transform: none !important; }
+/* 语义变体（底色强制覆盖） */
+button.primary {
+  background: linear-gradient(180deg, #3d7ffb, #2f6feb) !important;
+  border-color: rgba(255, 255, 255, .5) !important;
+  color: #fff !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .4), 0 8px 20px rgba(47, 107, 255, .34) !important;
+}
+button.primary:hover:not(:disabled) { background: linear-gradient(180deg, #4a89ff, #2f6feb) !important; }
+button.danger {
+  background: linear-gradient(180deg, #f0555a, #e5484d) !important;
+  border-color: rgba(255, 255, 255, .45) !important;
+  color: #fff !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .35), 0 8px 20px rgba(229, 72, 77, .30) !important;
+}
+button.danger:hover:not(:disabled) { background: linear-gradient(180deg, #f2666b, #e5484d) !important; }
+button.added,
+button.added:disabled {
+  opacity: 1;
+  background: var(--green-weak) !important;
+  border-color: #bfe5cb !important;
+  color: var(--green) !important;
+  font-weight: 600;
+  box-shadow: none !important;
+}
+button.added:not(:disabled):hover { background: #d3efdd !important; border-color: #9fd4b5 !important; }
+button.conflict { background: var(--red-weak) !important; border-color: #f5c6c2 !important; color: var(--red) !important; box-shadow: none !important; }
+button.conflict:hover:not(:disabled) { background: #fbdcd9 !important; }
+button.mutexwarn { background: var(--amber-weak) !important; border-color: #e0be78 !important; border-style: dashed !important; color: var(--amber) !important; box-shadow: none !important; }
+/* 选择类控件（分段 / 筛选 chip / 课表开关 / 周次）：圆角与边框统一，配色仍由 .on 控制 */
+.seg { border-radius: 10px; }
+.seg button,
+.chip,
+.tt-tg,
+.tt-wk { border-radius: 9px; }
+
+/* ---------- 表单控件 ---------- */
+select,
+input[type="text"],
+input[type="password"],
+input[type="number"],
+input[type="search"],
+textarea {
+  background: rgba(255, 255, 255, .68) !important;
+  border: 1px solid rgba(255, 255, 255, .85) !important;
+  border-radius: 10px !important;
+  box-shadow: inset 0 1px 2px rgba(16, 24, 40, .06);
+}
+
+/* ---------- 浮层（抽屉 / 弹窗 / 登录卡）：保留模糊，出现频率低 ---------- */
+.tt-drawer-panel {
+  background: linear-gradient(160deg, rgba(255, 255, 255, .72), rgba(255, 255, 255, .46)) !important;
+  border-left: 1px solid rgba(255, 255, 255, .6) !important;
+  box-shadow: -24px 0 70px rgba(16, 24, 40, .20) !important;
+  -webkit-backdrop-filter: blur(16px) saturate(150%);
+  backdrop-filter: blur(16px) saturate(150%);
+}
+.net-dialog,
+.login-card {
+  background: linear-gradient(160deg, rgba(255, 255, 255, .80), rgba(255, 255, 255, .56)) !important;
+  border: 1px solid rgba(255, 255, 255, .85) !important;
+  border-radius: 20px !important;
+  box-shadow: 0 30px 80px rgba(16, 24, 40, .28), var(--lg-inner) !important;
+  -webkit-backdrop-filter: blur(16px) saturate(150%);
+  backdrop-filter: blur(16px) saturate(150%);
+}
+.gate,
+.access-gate { background: transparent !important; }
+.login-field input {
+  background: rgba(255, 255, 255, .7) !important;
+  border: 1px solid rgba(255, 255, 255, .85) !important;
+}
+.tt-handle {
+  background: linear-gradient(180deg, rgba(255, 255, 255, .82), rgba(255, 255, 255, .5)) !important;
+  border: 1px solid rgba(255, 255, 255, .8) !important;
+}
+
+/* ---------- 侧边栏：浮动玻璃卡片 ---------- */
+.app-shell .shell-body { gap: 10px; }
+.app-shell #sidebar {
+  margin: 12px 0 12px 0;
+  border-radius: 0 18px 18px 0;
+  background: linear-gradient(160deg, rgba(255, 255, 255, .76), rgba(255, 255, 255, .48)) !important;
+  border: 1px solid rgba(255, 255, 255, .78) !important;
+  box-shadow: 0 18px 44px rgba(16, 24, 40, .16), var(--lg-inner) !important;
+  border-left: 0 !important;
+  color: #26313f;
+  -webkit-backdrop-filter: blur(14px) saturate(155%);
+  backdrop-filter: blur(14px) saturate(155%);
+  overflow: hidden;
+}
+.app-shell #sidebar .nav-item { color: #2b3648; }
+.app-shell #sidebar .nav-item:hover { background: rgba(47, 107, 255, .10); color: #1f55c4; }
+.app-shell #sidebar .nav-item.active {
+  background: linear-gradient(180deg, #3d7ffb, #2f6feb);
+  color: #fff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .35), 0 8px 18px rgba(47, 107, 255, .32);
+}
+.app-shell #sidebar .nav-item.active:hover {
+  background: linear-gradient(180deg, #3d7ffb, #2f6feb);
+  color: #fff;
+}
+.app-shell #sidebar .sidebar-foot {
+  color: #5b6678;
+  border-top: 1px solid rgba(16, 24, 40, .08);
+}
+.app-shell #sidebar .ni-badge { background: var(--red); }
+
+
+/* ---------- 课表抽屉：浮动玻璃卡片 ---------- */
+.tt-drawer { padding: 0; }
+.tt-drawer-panel {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  bottom: 12px;
+  left: auto;
+  height: auto;
+  border-radius: 18px !important;
+  border: 1px solid rgba(255, 255, 255, .72) !important;
+  box-shadow: 0 26px 64px rgba(16, 24, 40, .22), var(--lg-inner) !important;
+  transform: translateX(calc(100% + 22px));
+  transition: transform .3s ease;
+}
+.tt-drawer.open .tt-drawer-panel { transform: translateX(0); }
+.tt-drawer .tt-handle { right: 0; }
+.tt-drawer.open .tt-handle { right: calc(min(62vw, 900px) + 12px); }
+
+/* 修复：课表抽屉把手本身是 <button>，会被全局 button:hover/active 的
+   transform: translateY(-1px) / translateY(0) 覆盖掉“垂直居中”的
+   translateY(-50%)，导致鼠标悬停时上下跳动。这里用 !important 锁死变换。 */
+.tt-handle,
+.tt-drawer .tt-handle,
+.tt-handle:hover,
+.tt-handle:active,
+.tt-handle:focus-visible,
+.tt-drawer .tt-handle:hover,
+.tt-drawer .tt-handle:active {
+  transform: translateY(-50%) !important;
+}
+
+/* 课表也透明：让抽屉里的课表卡片/表格透出玻璃面板，而不是一块实心白。
+   只把“底”和“表头/节次列/网格线”做半透明，课程色块本身保持彩色不变。 */
+.tt-drawer .tt-card {
+  background: transparent !important;
+  border-color: rgba(255, 255, 255, .55) !important;
+  box-shadow: none !important;
+}
+.tt-drawer .tt-card > header.tt-card-head {
+  background: transparent !important;
+  border-bottom-color: rgba(120, 140, 170, .22) !important;
+}
+.tt-drawer .tt,
+.tt-drawer .tt tbody,
+.tt-drawer .tt tr {
+  background: transparent !important;
+}
+.tt-drawer .tt th,
+.tt-drawer .tt td {
+  border-color: rgba(120, 140, 170, .20) !important;
+}
+.tt-drawer .tt thead th {
+  background: rgba(255, 255, 255, .34) !important;
+}
+.tt-drawer .tt td.jie,
+.tt-drawer .tt th.jie {
+  background: rgba(255, 255, 255, .26) !important;
+}
+.tt-drawer .tt td.empty-cell {
+  background: transparent !important;
+}
+.tt-drawer .tt td.tt-cell {
+  background: transparent !important;
+}
+.tt-drawer .tt tr.jie-gap td.jie-gap-cell,
+.tt-drawer .tt tr.jie-gap td.jie-gap-bar {
+  background: transparent !important;
+}
+
+/* 课程色块：是「加透明」不是「变白」——保留各自的状态色相，只做半透明玻璃，
+   底下的玻璃面板/背景能透出来。不垫白底，颜色本身用带透明度的同色系渐变。 */
+.tt-drawer .tt td.tt-cell > .slot-stack .slot {
+  -webkit-backdrop-filter: blur(4px) saturate(150%);
+  backdrop-filter: blur(4px) saturate(150%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .40) !important;
+}
+/* 底色 = 明确的状态色（不是白底），整体做半透明玻璃：颜色清晰可辨，又能透出底层 */
+.tt-drawer .slot.selected {
+  background: linear-gradient(180deg, rgba(61, 127, 251, .74), rgba(45, 110, 235, .58)) !important;
+}
+.tt-drawer .slot.won {
+  background: linear-gradient(180deg, rgba(14, 167, 110, .74), rgba(10, 140, 92, .58)) !important;
+}
+.tt-drawer .slot.pending,
+.tt-drawer .slot.mutex {
+  background: linear-gradient(180deg, rgba(224, 138, 6, .76), rgba(190, 115, 4, .60)) !important;
+}
+.tt-drawer .slot.soft {
+  background: linear-gradient(180deg, rgba(224, 169, 74, .70), rgba(190, 140, 60, .54)) !important;
+}
+.tt-drawer .slot.hard {
+  background: linear-gradient(180deg, rgba(229, 72, 77, .76), rgba(200, 55, 60, .60)) !important;
+}
+/* 彩色底上用白字，保证对比 */
+.tt-drawer .tt td.tt-cell > .slot-stack .slot.selected,
+.tt-drawer .tt td.tt-cell > .slot-stack .slot.won,
+.tt-drawer .tt td.tt-cell > .slot-stack .slot.pending,
+.tt-drawer .tt td.tt-cell > .slot-stack .slot.mutex,
+.tt-drawer .tt td.tt-cell > .slot-stack .slot.soft,
+.tt-drawer .tt td.tt-cell > .slot-stack .slot.hard {
+  color: #fff !important;
+  text-shadow: 0 1px 1px rgba(0, 0, 0, .18);
+}
+
+/* ---------- 课程详情卡：液态玻璃 ---------- */
+.tt-detail {
+  background: linear-gradient(160deg, rgba(255, 255, 255, .80), rgba(255, 255, 255, .52)) !important;
+  border: 1px solid rgba(255, 255, 255, .72) !important;
+  border-radius: 16px !important;
+  box-shadow: 0 18px 46px rgba(16, 24, 40, .20), inset 0 1px 0 rgba(255, 255, 255, .85) !important;
+  -webkit-backdrop-filter: blur(18px) saturate(165%);
+  backdrop-filter: blur(18px) saturate(165%);
+  color: #1b2330 !important;
+}
+.tt-detail-head {
+  background: linear-gradient(180deg, rgba(255, 255, 255, .55), rgba(255, 255, 255, .24)) !important;
+  border-bottom: 1px solid rgba(255, 255, 255, .55) !important;
+  border-radius: 16px 16px 0 0 !important;
+}
+.tt-detail-title { color: #47536a !important; }
+.tt-detail-x {
+  background: transparent !important;
+  border: 0 !important;
+  box-shadow: none !important;
+  color: #8b97a9 !important;
+}
+.tt-detail-x:hover { background: rgba(47, 107, 255, .12) !important; color: #1f55c4 !important; }
+.tt-detail-body { color: #344054 !important; }
+
+/* ---------- 课程类别：玻璃展开选择器 ---------- */
+.tabsel-wrap {
+  position: relative;
+  display: inline-block;
+  min-width: 240px;
+  vertical-align: middle;
+}
+/* 派发方式：复用同一套玻璃选择器，宽度跟随行、过长省略 */
+#retryModeWrap {
+  flex: 1 1 320px;
+  min-width: 240px;
+  max-width: 560px;
+}
+#retryModeWrap .glass-select-trigger { white-space: nowrap; }
+#retryModeWrap #retryModeLabel {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.glass-select-trigger {
+  display: flex !important;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 11px 14px !important;
+  border-radius: 12px !important;
+  font-size: 14px !important;
+  font-weight: 500 !important;
+  color: #33405a !important;
+  text-align: left;
+  /* 去 backdrop-filter：避免「鼠标移入时玻璃层重合成→下拉闪烁/消失」的 Chromium 合成抖动 */
+  background: linear-gradient(180deg, #ffffff, #f2f6ff) !important;
+  border: 1px solid rgba(180, 200, 235, .9) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .95), 0 2px 8px rgba(16, 24, 40, .10) !important;
+  cursor: pointer;
+  transition: box-shadow .16s, background .16s, transform .16s;
+}
+.glass-select-trigger:hover {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .95), 0 4px 12px rgba(16, 24, 40, .14) !important;
+}
+.tabsel-wrap.open .glass-select-trigger {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .92), 0 6px 18px rgba(47, 107, 255, .18) !important;
+  border-color: rgba(47, 107, 255, .5) !important;
+}
+.gs-caret {
+  color: #7c8899;
+  font-size: 12px;
+  transition: transform .18s;
+  flex: 0 0 auto;
+}
+.tabsel-wrap.open .gs-caret { transform: rotate(180deg); }
+.glass-select-panel {
+  position: absolute;
+  z-index: 80;
+  left: 0;
+  right: 0;
+  top: calc(100% + 6px);
+  padding: 6px;
+  border-radius: 14px;
+  /* 面板用不透明底色 + 独立图层，不再用 backdrop-filter / 动画，鼠标进出零重合成抖动 */
+  background: linear-gradient(160deg, #ffffff, #f4f8ff);
+  border: 1px solid rgba(170, 195, 235, .9);
+  box-shadow: 0 18px 42px rgba(16, 24, 40, .22), inset 0 1px 0 rgba(255, 255, 255, .96);
+  max-height: 330px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  transform: translateZ(0);
+  backface-visibility: hidden;
+}
+.gs-head {
+  padding: 6px 10px 7px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: .4px;
+  color: #8a96a8;
+  border-bottom: 1px solid rgba(120, 140, 170, .18);
+  margin-bottom: 4px;
+}
+.gs-item {
+  display: flex !important;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 9px 12px !important;
+  border-radius: 9px !important;
+  border: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  color: #33405a !important;
+  font-size: 13.5px !important;
+  font-weight: 500 !important;
+  text-align: left;
+  cursor: pointer;
+  transform: none !important;
+}
+.gs-item:hover { background: rgba(47, 107, 255, .10) !important; color: #1f55c4 !important; }
+.gs-item.on { background: rgba(47, 107, 255, .14) !important; color: #1f55c4 !important; font-weight: 700 !important; }
+.gs-ck { color: #2f6feb; font-weight: 700; }
+
+/* ---------- 学分统计（学业情况页）：一级/二级展开都要玻璃透明 ---------- */
+/* 三张统计卡本身也调得更透，让液体背景透上来（默认 .card 的 74% 白在统计区显得发闷） */
+#rosterStats .credit-card {
+  background: linear-gradient(155deg, rgba(255, 255, 255, .42), rgba(255, 255, 255, .22)) !important;
+  border-color: rgba(255, 255, 255, .55) !important;
+  box-shadow: 0 10px 30px rgba(16, 24, 40, .08),
+              inset 0 1px 0 rgba(255, 255, 255, .85) !important;
+}
+#rosterStats .credit-card > header {
+  background: linear-gradient(180deg, rgba(255, 255, 255, .34), rgba(255, 255, 255, .10)) !important;
+  border-bottom: 1px solid rgba(255, 255, 255, .45) !important;
+}
+
+/* 表头 / 页脚 / 悬停 / 展开区原本是实色（#f7f9fc、#fafbfd…），改成半透明白，
+   让底下的彩色液体背景透上来，与整站玻璃质感一致。 */
+.credit-table thead th {
+  background: rgba(255, 255, 255, .30) !important;
+  border-bottom-color: rgba(120, 145, 185, .18) !important;
+}
+.credit-table th,
+.credit-table td {
+  border-bottom-color: rgba(120, 145, 185, .16) !important;
+}
+.credit-table tfoot td {
+  background: rgba(255, 255, 255, .26) !important;
+  border-top-color: rgba(120, 145, 185, .16) !important;
+}
+.credit-table tbody tr:hover td {
+  background: rgba(120, 160, 255, .10) !important;
+}
+.credit-row-clickable:hover td {
+  background: rgba(120, 160, 255, .12) !important;
+}
+
+/* 一级展开：整块明细单元格做成玻璃面板 */
+#rosterStats .credit-detail > td {
+  background: transparent !important;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .45),
+              inset 0 -1px 0 rgba(255, 255, 255, .18) !important;
+}
+#rosterStats .credit-courses { padding: 6px 12px 10px; }
+
+/* 二级展开：点开课程行后弹出的详情，做成一张小玻璃卡 */
+#rosterStats .cc-sub {
+  background: rgba(255, 255, 255, .10) !important;
+  border: 1px solid rgba(255, 255, 255, .5) !important;
+  -webkit-backdrop-filter: blur(6px) saturate(135%);
+  backdrop-filter: blur(6px) saturate(135%);
+  border-radius: 12px !important;
+  padding: 8px 12px !important;
+  margin: 2px 0 8px 22px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .72),
+              0 8px 20px rgba(16, 24, 40, .07) !important;
+}
+#rosterStats .cc-course-head { border-radius: 8px; }
+#rosterStats .cc-course-head:hover {
+  background: rgba(120, 160, 255, .12) !important;
+}
+#rosterStats .cc-course { border-bottom-color: rgba(120, 145, 185, .14) !important; }

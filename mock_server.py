@@ -210,7 +210,11 @@ class CaptureStore:
 
 class _Handler(BaseHTTPRequestHandler):
     store: CaptureStore = None  # 由 start_mock 注入
-    hits = {"exact": 0, "relaxed": 0, "nofilter": 0, "miss": 0, "write": 0, "stub": 0}
+    #: 学业情况统计的离线数据（可选）。放在抓包目录下的 academic.json：
+    #:   {"kcxzList":[{KCXZMC,KCXZDM,XXXF,RN}], "items":[学生行...]}
+    #: 有它就优先回放（模块 N551247 平时没被选课抓包覆盖，靠这份文件离线可看）。
+    academic: dict | None = None
+    hits = {"exact": 0, "relaxed": 0, "nofilter": 0, "miss": 0, "write": 0, "stub": 0, "academic": 0}
 
     def log_message(self, fmt, *args):  # 静音默认访问日志（用我们自己的）
         pass
@@ -273,6 +277,27 @@ class _Handler(BaseHTTPRequestHandler):
                 }, ensure_ascii=False), "write")
             return
 
+        # 学业情况统计（模块 N551247，独立于选课抓包）：有 academic.json 就回放，
+        # 否则落到下面的抓包匹配 / 404。字段形状与真实教务一致，client 照常解析。
+        if self.academic is not None:
+            if "xyyj_cxJhyqKcxzList.html" in path:
+                self.hits["academic"] += 1
+                logger.info("[academic] %s %s → 课程性质 %d 项",
+                            method, path, len(self.academic.get("kcxzList", [])))
+                self._reply(200, json.dumps(
+                    {"kcxzList": self.academic.get("kcxzList", [])},
+                    ensure_ascii=False), "academic")
+                return
+            if "xyyj_cxXsxyqkglIndex.html" in path:
+                items = self.academic.get("items", [])
+                self.hits["academic"] += 1
+                logger.info("[academic] %s %s → 学生 %d 名", method, path, len(items))
+                self._reply(200, json.dumps(
+                    {"items": items,
+                     "totalCount": self.academic.get("totalCount", len(items))},
+                    ensure_ascii=False), "academic")
+                return
+
         entry, tier = self.store.match(method, self.path, body)
         if entry:
             self.hits[tier] += 1
@@ -307,10 +332,22 @@ def start_mock(capture_dir: str | Path, host: str = "127.0.0.1", port: int = 0):
     """起模拟教务服务器（后台线程）。返回 (httpd, 实际端口)。"""
     store = CaptureStore(capture_dir)
 
+    # 学业情况统计的可选离线数据（模块 N551247 不在选课抓包里）。
+    academic = None
+    af = Path(capture_dir) / "academic.json"
+    if af.exists():
+        try:
+            academic = json.loads(af.read_text(encoding="utf-8"))
+            logger.info("mock 装载学业数据：%s（课程性质 %d 项，学生 %d 名）",
+                        af, len(academic.get("kcxzList", [])), len(academic.get("items", [])))
+        except Exception:
+            logger.exception("学业数据加载失败，忽略：%s", af)
+
     class Handler(_Handler):
         pass
 
     Handler.store = store
+    Handler.academic = academic
     httpd = ThreadingHTTPServer((host, port), Handler)
     httpd.daemon_threads = True
     t = threading.Thread(target=httpd.serve_forever, name="mock-jwxt", daemon=True)

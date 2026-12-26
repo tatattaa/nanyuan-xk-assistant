@@ -235,6 +235,21 @@ class DropBody(BaseModel):
     jxbmc: str = ""
 
 
+class RosterBody(BaseModel):
+    """选课名单查询（探针/取数通用）。
+
+    教务「选课名单查询」是标准 jqGrid：POST `<页面>?gnmkdm=N255010&doType=query`，
+    分页/筛选参数都在表单里。为了在登录后先摸清接口与字段，这里允许前端/调试
+    传入 path / form，服务端只做「白名单路径 + 会话内转发」，把原始响应交回去，
+    不在后端猜字段。
+    """
+
+    path: str | None = Field(None, description="相对 jwglxt 的路径，限定 xkcx/ 或 xsxk/")
+    method: str = Field("post", description="post / get")
+    form: dict | None = Field(None, description="查询表单参数（学年/学期/分页等）")
+    doType: bool = Field(True, description="是否附加 &doType=query")
+
+
 # ---------------------------------------------------------------------------
 # 错误 → HTTP
 # ---------------------------------------------------------------------------
@@ -978,6 +993,58 @@ def create_app() -> FastAPI:
         except XKError as e:
             raise _fail(e)
 
+    # -- 选课名单查询（取数/探针）--------------------------------------------
+
+    @app.post("/api/roster")
+    def roster(body: RosterBody):
+        """选课名单查询：在**当前登录会话**内转发一次 jqGrid 查询，原样返回。
+
+        - 只读、零副作用（不改选课状态）。
+        - 路径白名单：xkcx/ 或 xsxk/，避免被当成任意代理。
+        - 返回 `json`（教务原始 JSON）或 `text`（非 JSON 时截断的原文），
+          方便前端/调试确认字段，再由前端按 课程性质/学期 归并学分。
+        """
+        from core.config import PATH_ROSTER_INDEX, GNMKDM_ROSTER
+
+        sess = RUNTIME.session
+        if not sess:
+            raise HTTPException(400, "尚未建立会话")
+        path = (body.path or PATH_ROSTER_INDEX).strip().lstrip("/")
+        if not (path.startswith("xkcx/") or path.startswith("xsxk/")):
+            raise HTTPException(400, "path 不在允许范围（仅 xkcx/ 或 xsxk/）")
+        url = sess.client.school.url(path, gnmkdm=GNMKDM_ROSTER)
+        if body.doType:
+            url += ("&" if "?" in url else "?") + "doType=query"
+        form = body.form or {}
+        try:
+            if (body.method or "post").lower() == "get":
+                r = sess.client.http.get(
+                    url,
+                    expect_states=(FailureKind.NOT_OPEN, FailureKind.MAINTENANCE),
+                )
+            else:
+                r = sess.client.http.post(
+                    url, form,
+                    expect_states=(FailureKind.NOT_OPEN, FailureKind.MAINTENANCE),
+                )
+        except XKError as e:
+            return {
+                "ok": False,
+                "url": url,
+                "kind": getattr(e.kind, "value", str(e.kind)),
+                "error": str(e),
+                "raw": (e.raw or "")[:4000],
+            }
+        d = r.json_or_none()
+        out: dict = {"ok": True, "url": url, "status": getattr(r, "status", None)}
+        if isinstance(d, (dict, list)):
+            out["json"] = d
+            if isinstance(d, dict):
+                out["keys"] = sorted(map(str, d.keys()))[:40]
+        else:
+            out["text"] = (r.text or "")[:4000]
+        return out
+
     # -- 退课 ---------------------------------------------------------------
 
     @app.post("/api/drop")
@@ -1428,6 +1495,13 @@ def create_app() -> FastAPI:
                 "X-Accel-Buffering": "no",  # 禁止中间层缓冲
             },
         )
+
+    # -- 校园网自动登录（与抢课互不联系）------------------------------------
+    # 只挂接口，不往 /api/state 里加字段、不碰 RUNTIME；/api/net/* 会被上面的
+    # 访问口令中间件一并保护（path.startswith("/api/")）。
+    from net.api import router as net_router
+
+    app.include_router(net_router)
 
     return app
 
