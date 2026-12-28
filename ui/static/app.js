@@ -1090,6 +1090,16 @@ async function loadTabs() {
     const r = await api('GET', '/api/tabs');
     S.tabs = r.items || [];
     S.tabsCached = !!r.cached;
+    // 🔴 2026-12-28 用户明确：教务**已关闭**时就不该还能选「课程类别」。
+    //    这批是上一轮开放期抓到的缓存（cached=True），拿出来当可选项会让人以为
+    //    现在还能查课 —— 界面显示 ≠ 实际可用。所以缓存只留在 S.tabs 里供清单
+    //    显示类别名，下拉一律回空占位；真正开放（r.cached=False）才列出来。
+    if (S.tabsCached) {
+      sel.innerHTML = '<option value="">— 无可用课程类别 —</option>';
+      logLine('教务当前未开放，暂无可用课程类别', 'warn');
+      updateTabHint();
+      return;
+    }
     if (!S.tabs.length) {
       sel.innerHTML = '<option value="">— 无可用课程类别 —</option>';
       updateTabHint();
@@ -1099,14 +1109,7 @@ async function loadTabs() {
       .map((t, i) => `<option value="${i}">${esc(t.name)}</option>`)
       .join('');
     sel.value = '0';
-    if (S.tabsCached) {
-      // 未开放期的 Index 页一个 Tab 都没有，这批是上一轮开放期抓到的缓存。
-      // 列出来是为了"刷新一下类别就没了"不再发生，但必须说清它现在不能用来查课。
-      logLine(`课程类别来自缓存（${S.tabs.length} 个）：${S.tabs.map((t) => t.name).join(' / ')}`
-        + '；教务当前未到选课期，这批类别只作展示，恢复开放后会自动重新抓取', 'warn');
-    } else {
-      logLine(`读取到 ${S.tabs.length} 个课程类别：${S.tabs.map((t) => t.name).join(' / ')}`, 'info');
-    }
+    logLine(`读取到 ${S.tabs.length} 个课程类别：${S.tabs.map((t) => t.name).join(' / ')}`, 'info');
   } catch (e) {
     sel.innerHTML = '<option value="">— 读取类别失败 —</option>';
     logLine('读取课程类别失败：' + e.message, 'err');
@@ -1139,6 +1142,13 @@ function updateTabHint() {
 /* 切换课程类别。抽成命名函数是因为「加载离线课程数据」也要走这条
    （它可能要把下拉切到有数据的那一类），走同一条路才不会两边行为不一致。 */
 function onTabChange() {
+  // 离线时下拉里装的是快照桶（value 带 snap: 前缀）—— 选中它等于「换一类落盘数据看」，
+  // 绝不能走真实类别的清理逻辑（那会 clearSnapCtx 把刚选好的桶清掉）。
+  const v = $('tabSel').value || '';
+  if (v.indexOf(SNAP_OPT_PREFIX) === 0) {
+    loadCoursesSnapshot(v.slice(SNAP_OPT_PREFIX.length));
+    return;
+  }
   updateTabHint();
   S.courses = [];
   $('courseList').innerHTML = '<div class="empty">类别已切换，请重新搜索</div>';
@@ -1316,6 +1326,22 @@ function clearSnapCtx() {
   S.snapBucket = null;
   hideSnapCats();
   renderSnapExitBtn();
+  // 若下拉已被「快照类别」占用，退出时恢复成真实类别；没有真实类别就回空占位。
+  // ⚠️ 只在**确实是快照选项**时才重建 —— 用户正常切真实类别也会走到这里，
+  //    无条件重建会把刚选中的那一项重置成第一项（选错类别）。
+  const sel = $('tabSel');
+  if (sel) {
+    const hasSnap = Array.prototype.some.call(sel.options,
+      (o) => (o.value || '').indexOf(SNAP_OPT_PREFIX) === 0);
+    if (hasSnap) {
+      // 只有「教务确实开放、类别真实可用」时才恢复成类别；缓存类别同样回空占位
+      // （见 loadTabs 里 2026-12-28 的说明：关闭期不该还能选类别）。
+      sel.innerHTML = (S.tabs && S.tabs.length && !S.tabsCached)
+        ? S.tabs.map((t, i) => `<option value="${i}">${esc(t.name)}</option>`).join('')
+        : '<option value="">— 无可用课程类别 —</option>';
+      if (S.tabs && S.tabs.length && !S.tabsCached) sel.value = '0';
+    }
+  }
 }
 
 /* 「✕ 取消查看」按钮：只在**正在看落盘数据**（`S.snapBucket` 非空）时露面。
@@ -1349,10 +1375,32 @@ function exitSnapshotView(fromButton) {
   const cntEl = $('courseCount');
   if (cntEl) cntEl.textContent = '';
   renderCoursesSnapBtn();
-  if (fromButton) {
-    logLine('已退出「查看落盘数据」，课程列表已清空。'
-      + '还想看上次保存的课程，再点「📂 上次数据」。', 'info');
-  }
+  if (!fromButton) return;
+  // ⭐ 用户 2026-12-28 要求：「不使用落盘数据就切回从教务获取的，切回顺便刷新一遍」。
+  //    所以「✕ 取消查看」不只是清列表 —— 还要把「课程类别」重新从教务拉一次，
+  //    否则下拉里留着的是快照选项（或者上一次的缓存类别），不是现在的真实类别。
+  return (async () => {
+    logLine('已退出「查看落盘数据」，课程列表已清空；正在从教务重新读取课程类别…', 'info');
+    if (S.running) {           // 抢课运行中不叠加 init 请求，只刷新本地下拉
+      await loadTabs();
+      return;
+    }
+    let initOk = null;
+    if (S.sessionState === 'ok') {
+      try {
+        initOk = await api('POST', '/api/init?force=1');   // force：真的重打一次教务，不吃缓存
+      } catch (e) {
+        logLine('从教务重新读取课程类别失败：' + e.message, 'warn');
+      }
+    }
+    await loadTabs();
+    try { await refreshState(); } catch (e) { /* 状态刷新失败不影响退出 */ }
+    if (S.tabs.length && !S.tabsCached) {
+      logLine(`已切回教务的课程类别（${S.tabs.length} 个）：${S.tabs.map((t) => t.name).join(' / ')}`, 'ok');
+    } else if (initOk) {
+      logLine('教务当前未开放，没有可用课程类别；等开放后点「刷新」再拉一次。', 'warn');
+    }
+  })();
 }
 
 /* 执行期该用哪个 Tab 下标：离线用桶里的，实时用下拉的。 */
@@ -1362,13 +1410,13 @@ function ctxTabIndex() {
   return currentTabIndex();
 }
 
-/* 「快照类别」条：把落盘课程里的每个类别桶列成可点按钮 —— 这就是「离线切换课程类别」。
+/* 「快照类别」条 —— 仅为兜底保留（正常路径已并进「课程类别」下拉，见
+   mergeSnapCatsIntoTabSelect）。只有下拉元素缺失、无法合并时才会走到这里。
 
-   🔴 为什么不直接把快照类别塞进上面那个「课程类别」下拉：那个下拉的 value 是
-   `S.tabs` 的**下标**，搜索/选班/加清单全靠它反查类别。往一个空的 S.tabs 里
-   塞快照类别，value 就再也对不上 S.tabs —— 点「搜索」或「加入清单」会拿错类别，
-   正是本项目最忌讳的「界面显示值 ≠ 执行值」。所以离线导航单独做一条，
-   只负责**换一份数据来看**，并且在加载成功时把 S.snapBucket 设好（执行路径读它）。 */
+   ⚠️ 合并进下拉时用 `snap:` 前缀，与 `S.tabs` 的纯数字下标严格区分：
+   搜索/选班/加清单的反查只认数字下标；`snap:` 选项由 onTabChange 拦截并
+   转去 loadCoursesSnapshot()，执行路径则靠 S.snapBucket 拿 tab_index/kklxdm。
+   这样不会出现「界面显示值 ≠ 执行值」。 */
 function renderSnapCats(buckets, curKey) {
   const el = $('snapCats');
   if (!el) return;
@@ -1396,6 +1444,32 @@ function hideSnapCats() {
   if (!el) return;
   el.style.display = 'none';
   el.innerHTML = '';
+}
+
+/* 离线（未开放期）时把「快照类别」并进「课程类别」下拉本身（2026-12-28 用户要求）。
+
+   当下拉此刻只有「— 无可用课程类别 —」这一个空占位时，下面再单挂一条
+   「快照类别：主修课程（2） 特殊课程（26）」属于同一件事画两遍。
+   所以「正在看落盘数据」时，直接把落盘桶写进 #tabSel 的选项：
+     · value 用 `snap:` 前缀，与真实类别的纯数字下标严格区分；
+     · 选中即 `onTabChange` 拦截并 loadCoursesSnapshot(key)。
+   退出查看时由 clearSnapCtx() 恢复成真实类别（或空占位）。 */
+const SNAP_OPT_PREFIX = 'snap:';
+
+function mergeSnapCatsIntoTabSelect(buckets, curKey) {
+  const sel = $('tabSel');
+  if (!sel) return false;
+  const list = buckets || [];
+  if (!list.length) return false;
+  sel.innerHTML = list.map((b) => {
+    const nm = b.kklxmc || b.kklxdm || '未命名';
+    return `<option value="${SNAP_OPT_PREFIX}${esc(b.key || '')}">${esc(nm)}（${b.count}）</option>`;
+  }).join('');
+  const want = SNAP_OPT_PREFIX + (curKey || '');
+  if (Array.prototype.some.call(sel.options, (o) => o.value === want)) sel.value = want;
+  // 触发器文案由 nav.js 的 MutationObserver(childList) → syncLabel() 自动同步
+  hideSnapCats();
+  return true;
 }
 
 function renderCourseHint(text, kind) {
@@ -1537,7 +1611,7 @@ async function loadCoursesSnapshot(forceKey) {
       //（未开放期建立会话拿不到 Tab），那是句假话。
       autoNote = currentTab()
         ? `（当前类别上次没保存过，已改用「${pick.kklxmc || pick.kklxdm}」）`
-        : `（课程类别下拉是空的：未开放期建立会话拿不到 Tab；已改用「${pick.kklxmc || pick.kklxdm}」）`;
+        : '';
       if (btn) btn.textContent = '加载中…';
       // 用 key 精确取 —— 只给 kklxdm 的话，「板块课」这两桶（都是 06）会取错
       r = await api('GET', '/api/courses/snapshot/load?key=' + encodeURIComponent(pick.key || ''));
@@ -1567,9 +1641,6 @@ async function loadCoursesSnapshot(forceKey) {
       //    必须排在它**后面**，否则刚设好就被自己清掉了。
       onTabChange();
       switched = `（已自动切到「${b.kklxmc || b.kklxdm}」）`;
-    } else if (!canSwitch) {
-      switched = '（课程类别下拉是空的：未开放期建立会话拿不到 Tab；'
-        + '改用下面的「快照类别」条来切换看哪一类）';
     }
     // ⭐ 记住「现在看的是哪一桶」—— 离线选班/加清单要靠它的 tab_index。
     //    groupByCourse 之前设好，后面 renderCourses → expandClasses 立刻就要用。
@@ -1582,8 +1653,11 @@ async function loadCoursesSnapshot(forceKey) {
     };
     // 「✕ 取消查看」的显隐跟着它走（这一刻起才算「正在看落盘数据」）
     renderSnapExitBtn();
-    // 离线类别切换条：列出所有桶，当前那一个高亮
-    renderSnapCats(r.available || [], b.key);
+    // 离线类别切换：下拉为空时直接并进「课程类别」下拉（见 mergeSnapCatsIntoTabSelect），
+    // 有真实类别时才退回独立的「快照类别」条。
+    if (!mergeSnapCatsIntoTabSelect(r.available || [], b.key)) {
+      renderSnapCats(r.available || [], b.key);
+    }
     S.courses = groupByCourse(r.rows || []);
     renderCourses(S.courses);
     const when = b.saved_at
@@ -1591,24 +1665,12 @@ async function loadCoursesSnapshot(forceKey) {
     logLine(`已加载上次搜索的课程数据：${b.kklxmc || b.kklxdm} 共 ${r.count} 个教学班`
       + `${b.keyword ? `（搜索关键词「${b.keyword}」）` : ''}，保存于 ${when}`
       + switched + autoNote, autoNote ? 'warn' : 'ok');
-    const why = (S.isOpen === false)
-      ? '教务当前未开放，查不到课 —— 这份就是这时用来代替「搜索」的。'
-      : '等教务未开放、搜不到课时，这个按钮就是「搜索」的替代品。';
-    // 教学班数据的落盘情况：直接说清楚「哪些课离线还能选班」，别让用户点了才知道
-    const cs = S.classesSnap;
-    const clsTip = (cs && cs.count)
-      ? `「选班」离线也能用：展开时若教务查不到，会自动改用上次保存的教学班数据`
-        + `（已保存 ${cs.count} 门课）。`
-        + '<br>⚠️ 离线加入清单后，提交用的令牌会在**开始抢课时**由程序重新获取 —— '
-        + '不会用上次那个已经作废的。'
-      : '「选班」需要教务开放后才能用（还没有保存过任何教学班数据）。';
     renderCourseHint(
-      `📂 这是**上次搜索保存下来的**课程数据（类别「${esc(b.kklxmc || b.kklxdm)}」，保存在 ${esc(when)}）。`
-      + '<br>用上面的「快照类别」条可以切换到**别的类别**看（离线时课程类别下拉是空的）。'
-      + (autoNote ? '<br>' + esc(autoNote) : '')
-      + '<br>' + esc(why)
-      + '<br>' + clsTip
-      + (S.isOpen === true ? '<br>现在是开放期 —— 点「搜索」拿到的才是实时数据。' : '')
+      `📂 这是上次搜索保存下来的课程数据（保存在 ${esc(when)}）。`
+      + '<br>' + (S.isOpen === true
+        ? '教务当前已开放 —— 点「搜索」就能拿到实时课程。'
+        : '教务当前未开放，查不到课 —— 这份就是这时用来代替「搜索」的。')
+      + '<br>保存的数据也可以加入抢课清单用来抢课（教务系统开放了抢课的前提下）'
       + '<br>看完想回到正常状态：点标题栏右侧的「<b>✕ 取消查看</b>」（会清空这个列表）；'
       + '或者点「<b>刷新</b>」重新问一次教务 —— '
       + (S.isOpen === true
@@ -1639,10 +1701,16 @@ $('btnCoursesSnap').onclick = () => loadCoursesSnapshot();
    返回 true = 拿到了实时数据（调用方据此判断「已经切回实时模式」）。 */
 async function doSearch(opts) {
   const o = opts || {};
+  // 正在看落盘数据时点「搜索」= 不再使用落盘数据 → 先退出离线上下文（清 snapBucket），
+  // 再按真实「课程类别」走实时搜索。否则下拉里的 value 是 `snap:`，currentTabIndex()
+  // 恒为 -1，只会报「请先建立会话」——用户明明只是点了搜索。
+  if (S.snapBucket) exitSnapshotView(false);
   const kw = $('kw').value.trim();
   const ti = currentTabIndex();
   if (ti < 0) {
-    if (!o.silent) logLine('请先建立会话（以读取课程类别）', 'warn');
+    if (!o.silent) logLine(S.sessionState === 'ok'
+      ? '当前没有可用的课程类别（教务未开放，开放后再搜索）'
+      : '请先建立会话（以读取课程类别）', 'warn');
     return false;
   }
   // ⚠️ 必须在 renderCourses 之前取：重画会把 DOM 连同 S.expanded 一起作废。
@@ -3196,7 +3264,7 @@ function renderClassRows(ex) {
     ? `<div class="note warn" style="margin:6px 0 0;padding:6px 9px">`
       + `📂 <b>离线数据</b>（保存于 ${esc(offWhen)}）—— 教务当前查不到教学班，`
       + `这是上次展开时存下来的，<b>余量可能已经变了</b>。`
-      + `「+ 加入清单」照常可用；提交用的令牌会在<b>开始抢课时</b>由程序重新获取（现在这个已作废、不带）。`
+      + `「+ 加入清单」照常可用。`
       + `</div>`
     : '';
 
@@ -3604,13 +3672,11 @@ function renderSnapshotBar() {
   const when = s.saved_at
     ? new Date(s.saved_at * 1000).toLocaleString('zh-CN', { hour12: false })
     : '时间未知';
-  const courses = (s.courses || []).join('、');
-  const more = s.count > (s.courses || []).length ? ` 等 ${s.count} 门` : '';
   // 「未开放期」= 登录态有效、但教务还没开选课。那时课搜不到、已选也刷不出来，
   // 正是这份数据最有用的时候，所以说得明确一点，别让用户以为界面坏了。
   const closed = (S.sessionState === 'ok') && (S.isOpen === false);
   const tip = closed
-    ? '当前教务未开放，查不到课程 —— 可以加载上次保存的数据来查看。'
+    ? '当前教务未开放，查不到课程 —— 可以加载上次保存的数据来抢课。'
     : '启动时不会自动载入清单；要用上次那份可以点右边加载。';
   el.className = 'note' + (closed ? ' warn' : ' info');
   el.style.display = '';
@@ -3624,7 +3690,6 @@ function renderSnapshotBar() {
              style="margin-left:-4px;padding:3px 7px;line-height:1;color:var(--text-3)">✕</button>`
     + `</div>`
     + `<div class="muted" style="margin-top:4px">${esc(tip)}`
-    + (courses ? `<br>内容：${esc(courses)}${esc(more)}` : '')
     + `</div>`;
   const btn = $('btnLoadSnapshot');
   if (btn) btn.onclick = () => loadSnapshot(btn);
