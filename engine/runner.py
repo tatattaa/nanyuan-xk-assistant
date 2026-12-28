@@ -262,8 +262,19 @@ def not_open_grace_for_mode(mode: object) -> float:
             if normalize_retry_mode(mode) == RETRY_ROUND_ROBIN
             else SERIAL_NOT_OPEN_GRACE_S)
 
+
+def not_open_wait_for_mode(mode: object) -> float:
+    """这个派发方式下「未开放」每一轮的等待（秒）。
+
+    轮流模式不吃额度 → 可以压到 0.3 秒，发现开放更快；
+    串行模式吃额度 → 必须保持 1 秒，维持 `MAX_ATTEMPTS × 节拍 > 串行耐心`。
+    """
+    return (NOT_OPEN_RETRY_WAIT_S
+            if normalize_retry_mode(mode) == RETRY_ROUND_ROBIN
+            else SERIAL_NOT_OPEN_WAIT_S)
+
 #: ⭐ **预热相尾段**（2026-10-13 用户要求「最后 3 秒固定 1 秒」；
-#:   2026-12-28 用户要求「做 1/2/3」后加密为「最后 3 秒 250ms 一轮」）。
+#:   2026-12-28 用户要求「做 1/2/3」后加密为「尾段 250ms 一轮」，再按用户要求收到「最后 2 秒」）。
 #:
 #: 预热相本身是**退避**的（`Plan::warmup_interval_ms` 1.5 s → ×`warmup_backoff` 1.5
 #: → 封顶 `warmup_max_interval_ms` 8 s），退避的理由是「开放前教学班查不到，
@@ -273,26 +284,33 @@ def not_open_grace_for_mode(mode: object) -> float:
 #: 所以在最后这几秒改成固定加密节拍，让「T0 前」与「T0 后」的探测粒度接得上。
 #:
 #: ⭐ 2026-12-28 实测结论：1 秒节拍 + 一次 Index GET 的往返，使「发现已开放」
-#:    最坏要 ~2 s（13:00:00 那次还没开、13:00:02 才探到）。改为最后 3 秒每
+#:    最坏要 ~2 s（13:00:00 那次还没开、13:00:02 才探到）。改为尾段每
 #:    250 ms 一轮后，发现延迟的下界从「最多 1 s 的等」压到「约一次 RTT」。
 #:    250 ms 已明显小于单发 Index 的往返（~0.3–0.6 s），再密也只是排在 RTT 后面。
-#:    2026-12-28 用户复盘后要求把加密窗口由 5 s 收到 3 s：临点前的收益主要来自
-#:    「最后一次采样别落在 T0−8 s」，3 s 已足够覆盖；窗口再长只是多排几发无效 GET。
+#:    2026-12-28 用户复盘后要求把加密窗口由 5 s 收到 3 s、2026-12-28 晚再收到 2 s：临点前的收益主要来自
+#:    「最后一次采样别落在 T0−8 s」，2 s 已足够覆盖（实测迟到约 2 s）；窗口再长只是多排几发无效 GET。
 #:
-#: ⚠️ 只在这几秒内加密 —— 未开放期多花的请求极其有限（约 12 个 GET），
+#: ⚠️ 只在这几秒内加密 —— 未开放期多花的请求极其有限（约 8 个 GET），
 #:    不会变成「整段预热相都在密集轮询」。
-PREWARM_TAIL_S = 3.0
+PREWARM_TAIL_S = 2.0
 PREWARM_TAIL_INTERVAL_S = 0.25
 
-#: 「未开放」每一轮重抓上下文之间的等待（秒）。
+#: 「未开放」每一轮重抓上下文之间的等待（秒）—— **轮流模式**用的值。
 #:
 #: 这个数直接等于「教务开放后多久这边才发现」的**上界** —— 因为探测开放靠的就是
 #: NOT_OPEN 分支里那次无条件重抓（`_grab_context(force=True)`），没有别的通路。
 #:
-#: ⭐ **2026-10-13 用户要求 2 秒 → 1 秒**（发现得更快；代价是每秒 1 个 GET 选课首页）。
-#: 🔴 它是**全局**值（不分模式），所以两种模式一起变 —— 这正是串行上限被迫
-#:   从 20 提到 31 的原因，见 `NOT_OPEN_GRACE_S` 上方那条不等式。
-NOT_OPEN_RETRY_WAIT_S = 1.0
+#: 2026-10-13 用户要求 2 秒 → 1 秒；2026-12-28 再要求压到 0.3 秒（T0 后更快发现
+#: 「刚好晚开」）。0.3 秒 ≈ 单发 Index 往返（0.3–0.6 s）量级，再低就只是排连接。
+NOT_OPEN_RETRY_WAIT_S = 0.3
+
+#: 串行模式的未开放重抓节拍（秒）—— **故意保持 1 秒，不跟轮流一起降**。
+#:
+#: 🔴 串行模式未开放的每一轮照旧吃 `item.max_attempts`，所以必须满足
+#:   `MAX_ATTEMPTS × 节拍 > SERIAL_NOT_OPEN_GRACE_S`（31 × 1 = 31 > 30），
+#:   否则次数闸会抢在时间耐心前面收口，把「教务还没开」说成「次数用完了」。
+#:   节拍降到 0.3 后 31 × 0.3 = 9.3 < 30，这条不等式就破了 —— 所以要单独一个值。
+SERIAL_NOT_OPEN_WAIT_S = 1.0
 
 
 # ---------------------------------------------------------------------------
@@ -805,7 +823,7 @@ class GrabbingRunner:
             #    为什么需要：退避是为了「离 T0 还远时少打扰教务」，但**越接近 T0 越需要密** ——
             #    教务常常就在开抢那一刻才开放，这时采样越稀，越容易「到点了还以为没开」。
             #    而封顶 8 秒意味着：若上一次采样落在 T0−8.2 s，下一觉会直接睡到 T0
-            #    （`min(deadline, …)` 把它夹住了）→ **最后 3 秒一次都不探**。
+            #    （`min(deadline, …)` 把它夹住了）→ **尾段一次都不探**。
             #    所以这里不只是「尾段改用 1 秒」，还要**保证不睡过尾段起点**（下面那个 min）。
             remain = deadline - time.monotonic()
             if remain <= 0:
@@ -1517,6 +1535,7 @@ class GrabbingRunner:
         #    所以口径必须是「按时间，且永远用最近一轮刚抓的那份」。
         if kind is FailureKind.NOT_OPEN:
             grace = not_open_grace_for_mode(self.plan.retry_mode)
+            wait_s = not_open_wait_for_mode(self.plan.retry_mode)
             is_server_closed = source == "server_body"
             if tk.waited_closed >= grace:
                 item.state = TaskState.FAILED
@@ -1539,8 +1558,8 @@ class GrabbingRunner:
                 #      不必每轮重抓两跳，直接按节拍再探即可。
                 if not serial_mode and item.attempts > 0:
                     item.attempts -= 1
-                tk.waited_closed += NOT_OPEN_RETRY_WAIT_S
-                tk.ready_at = time.monotonic() + NOT_OPEN_RETRY_WAIT_S
+                tk.waited_closed += wait_s
+                tk.ready_at = time.monotonic() + wait_s
                 self._log(
                     EventType.LOG,
                     item,
@@ -1586,8 +1605,8 @@ class GrabbingRunner:
                     self._resolve_do_id(item)
                 except XKError as e:
                     self._log(EventType.LOG, item, f"重解析教学班失败：{e}")
-            tk.waited_closed += NOT_OPEN_RETRY_WAIT_S
-            tk.ready_at = time.monotonic() + NOT_OPEN_RETRY_WAIT_S
+            tk.waited_closed += wait_s
+            tk.ready_at = time.monotonic() + wait_s
             return _NEXT
 
         # ⭐ 蹲课（max_attempts <= 0）下，满员**可重试**：蹲的恰恰就是「有人退课」

@@ -474,9 +474,9 @@ print("=" * 62)
 # 用户原话：「串行模式保留旧方案，轮流模式用现改的这个，并且将这模式的次数闸改到 31 次」。
 # 所以这一段的**期望与 ⑥-2 正好相反** —— 同一份代码里两条分支，必须各钉一遍，
 # 否则将来谁把分支条件写反了都不会被发现。
-_grace0b, _wait0b = R.SERIAL_NOT_OPEN_GRACE_S, R.NOT_OPEN_RETRY_WAIT_S
+_grace0b, _wait0b = R.SERIAL_NOT_OPEN_GRACE_S, R.SERIAL_NOT_OPEN_WAIT_S
 try:
-    R.NOT_OPEN_RETRY_WAIT_S = 0.15
+    R.SERIAL_NOT_OPEN_WAIT_S = 0.15
     R.SERIAL_NOT_OPEN_GRACE_S = 1.0
     srv_s = FakeServer(closed=True)
     cli_s = FakeClient(srv_s)
@@ -502,7 +502,7 @@ try:
     expect("  串行下也没往服务器发过写请求（仍然是零请求，只是额度被计入）",
            len(srv_s.submits()) == 0, f"{srv_s.submits()}")
 finally:
-    R.SERIAL_NOT_OPEN_GRACE_S, R.NOT_OPEN_RETRY_WAIT_S = _grace0b, _wait0b
+    R.SERIAL_NOT_OPEN_GRACE_S, R.SERIAL_NOT_OPEN_WAIT_S = _grace0b, _wait0b
 
 print()
 print("=" * 62)

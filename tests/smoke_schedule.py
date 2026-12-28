@@ -312,7 +312,7 @@ expect("最终抢到且次数正确", item5.state.value == "won" and item5.attem
 
 # ===========================================================================
 print()
-print("场景 E2：预热尾段（最后 5 秒）加密到 250ms 采样（2026-12-28 用户要求「做123」）")
+print("场景 E2：预热尾段（最后 2 秒）加密到 250ms 采样（2026-12-28 用户要求「做123」）")
 # ===========================================================================
 # 为什么单独钉这一条：预热相整体是**退避**的（1.5s → ×1.5 → 封顶 8s），
 # 封顶 8 秒会让「最后一次采样」停在 T0−8s 附近，最后几秒一次都不探 ——
@@ -356,7 +356,7 @@ if _ps:
     _inits = [m for n, m, _ in _cli6.calls if n == "init" and m <= _fire_mono]
     _tail = [m for m in _inits if m >= _deadline - 3.0]
     _gaps = [round(b - a, 3) for a, b in zip(_tail, _tail[1:])]
-    print(f"   预热重抓 {len(_inits)} 次；尾段（deadline−3s 内）{len(_tail)} 次；间隔 {_gaps}")
+    print(f"   预热重抓 {len(_inits)} 次；尾段（deadline-3s 内）{len(_tail)} 次；间隔 {_gaps}")
     expect("⭐ 尾段至少采样 2 次（退避封顶 8 秒时这里会只有 0~1 次）",
            len(_tail) >= 2, f"尾段只有 {len(_tail)} 次")
     expect("⭐⭐ 尾段相邻间隔 ≤ 0.6 秒（250ms 节拍，留调度抖动余量）",

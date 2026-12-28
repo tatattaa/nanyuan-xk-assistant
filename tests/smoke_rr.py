@@ -376,6 +376,7 @@ plan_e.add(PlanItem(kch_id="A", do_id="", kcmc="课A", precheck=True,
                     max_attempts=20, interval_ms=10))
 R.NOT_OPEN_GRACE_S = 0.3        # 生产 30 秒；这里压到 0.3 秒够用
 R.NOT_OPEN_RETRY_WAIT_S = 0.05
+R.SERIAL_NOT_OPEN_WAIT_S = 0.05   # 本段是 serial，节拍取串行那个值
 run(cli_e, plan_e, timeout=15)
 print(f"   预检调用 {cli_e.prechecks} 次，闸门挡下 {cli_e.gate_blocks} 次，"
       f"状态 {plan_e.items[0].state}")

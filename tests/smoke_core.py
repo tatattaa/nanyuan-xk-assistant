@@ -24,7 +24,8 @@ from core.drop import drop_state
 from engine import GrabbingRunner, Plan, PlanItem, Event, EventType, TaskState
 from engine.plan import max_attempts_for_mode as _mam  # noqa: E402
 from engine.runner import not_open_grace_for_mode as _grace  # noqa: E402
-from engine.runner import NOT_OPEN_RETRY_WAIT_S as _tick_s  # noqa: E402
+from engine.runner import (NOT_OPEN_RETRY_WAIT_S as _rr_tick_s,  # noqa: E402
+                           SERIAL_NOT_OPEN_WAIT_S as _tick_s)
 
 # ---- 离线断言（不碰网络）--------------------------------------------------
 _fails = []
@@ -554,6 +555,8 @@ expect("⭐⭐ 串行方案自洽：上限 × 未开放重抓节拍 > 串行耐�
        f"{_mam('serial')} × {_tick_s} = {_mam('serial') * _tick_s} 需 > {_grace('serial')}")
 expect("⭐ 生产节拍 = 1 秒（用户 2026-10-13 要求：开放后最迟 1 秒被发现）",
        _tick_s == 1.0, _tick_s)
+expect("⭐ 轮流模式的未开放节拍已压到 0.3 秒（2026-12-28）",
+       _rr_tick_s == 0.3, _rr_tick_s)
 expect("⭐ 未开放耐心也按模式取（串行 30 秒＝旧方案 / 轮流 60 秒）",
        _grace("round_robin") == 60.0 and _grace("serial") == 30.0,
        f"rr={_grace('round_robin')} serial={_grace('serial')}")
