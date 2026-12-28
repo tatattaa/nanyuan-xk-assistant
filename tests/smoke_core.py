@@ -6,7 +6,7 @@ from pathlib import Path
 sys.path.insert(0, ".")
 from core import ZfClient, Credential, get_credential, FailureKind, XKError
 from core.credit import parse_credit
-from core.client import parse_full_msg, parse_hidden_inputs, parse_tabs
+from core.client import OpenState, page_is_open, parse_full_msg, parse_hidden_inputs, parse_tabs
 from core.clock import ServerClock, parse_http_date
 from core.config import (
     CLASS_FIELDS,
@@ -583,6 +583,18 @@ _COLD_NO_TEXT = '<input type="hidden" name="iskxk" value="0"/>'
 expect("即便没有提示语，iskxk=0 仍可判关闭",
        parse_hidden_inputs(_COLD_NO_TEXT).get("iskxk") == "0")
 
+# ---- page_is_open 三态（2026-12-28 P0）------------------------------------
+expect("page_is_open 三态：iskxk=1 → OPEN",
+       page_is_open("", {"iskxk": "1"}) is OpenState.OPEN)
+expect("page_is_open 三态：iskxk=0 → CLOSED",
+       page_is_open("", {"iskxk": "0"}) is OpenState.CLOSED)
+expect("page_is_open 三态：缺 iskxk → UNKNOWN（绝不默认 OPEN）",
+       page_is_open("", {}) is OpenState.UNKNOWN)
+expect("UNKNOWN 的布尔值为 False（旧布尔用法也不会误判为开放）",
+       bool(page_is_open("", {})) is False)
+expect("提示语优先：iskxk=1 但页面说不属于选课阶段 → CLOSED",
+       page_is_open("对不起，当前不属于选课阶段", {"iskxk": "1"}) is OpenState.CLOSED)
+
 # expect_states 机制本身：命中的状态不抛异常，未命中照抛
 _http_src = Path(__file__).resolve().parents[1] / "core" / "http.py"
 _http_txt = _http_src.read_text(encoding="utf-8")
@@ -638,7 +650,7 @@ expect("serve.py 对残留环境变量会大字告警",
 expect("serve.py 的「教务目标」按实际生效值判断（不是按 --mock 猜）",
        "_eff = _school_from_env()" in _serve_txt)
 expect("--real 与 --mock 互斥",
-       "a.real and a.mock" in _serve_txt)
+       "a.real and (a.mock or a.mock2)" in _serve_txt)
 
 # ---- 作息表（节次 → 上下课时间）--------------------------------------------
 # 用户 2026-09-29 提供、**2026-10-01 补齐 6、7 节**。编号连续 1-15，
@@ -675,4 +687,3 @@ if _fails:
     print(f"=== 自检失败 {len(_fails)} 项：{_fails} ===")
     raise SystemExit(1)
 print("=== 核心层 + 引擎层 导入与自检全部通过 ===")
-

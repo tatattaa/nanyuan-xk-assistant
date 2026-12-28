@@ -67,7 +67,7 @@ function applyModeAttempts() {
 //: 🔴 **唯一权威就是这三行** —— 标题旁的版本徽章、页面最底部的页脚，
 //:    都由 `fillVersionFooter()` 从这里注入（index.html 里只放空壳 `data-ver` / `data-footer`）。
 //:    **改版本号只改 `APP_VERSION` 一处**，别去 HTML 里再写一遍（那必然漏改）。
-const APP_VERSION = 'v1.3.0';
+const APP_VERSION = 'v1.3.1';
 const SCHOOL_SYS = '正方教务系统 V-9.0';
 const DISCLAIMER =
   '本工具仅供个人学习与技术研究使用，非学校官方工具，与学校及教务部门无关。' +
@@ -164,6 +164,13 @@ const S = {
   selected: [],          // 规范化后的已选课程（含 slots）
   selectedLoaded: false,
   selectedAt: 0,
+  // ⭐ 个人课表（2026-12-27）：**抢课未开放**时的课表数据源。
+  //   开放期教务「已选课程」接口有数据，课表走 S.selected；
+  //   未开放期那条接口没有数据，改走 /api/personal-timetable（个人课表查询）。
+  personalTt: [],
+  personalTtLoaded: false,
+  personalTtLoading: false,
+  personalTtAt: 0,       // 上次尝试时刻（失败退避用，防轮询每轮重试）
 
   // ---- 课表与冲突 ----
   conflicts: {},     // key(=do_id 或 kch_id) -> {level, hits, count}
@@ -375,7 +382,23 @@ async function refreshState(opts) {
     renderGate();
     // `inited` / `is_open` 只是**上次 init 时**的快照，登录态一失效就毫无意义。
     // 存下来供学分条等组件区分「未开放」与「未登录」两种读不到数据的情形
+    const prevIsOpen = S.isOpen;
     S.isOpen = (s.inited && S.sessionState === 'ok') ? !!s.is_open : null;
+    // ⭐ 抢课未开放 → 课表改走「个人课表查询」（只做一次，状态从开放↔关闭翻转时才重拉）。
+    //    opts.skipPersonalTt：调用方（课表「刷新」）自己要先判断开放状态再决定拉哪边，
+    //    避免这里自动拉一次、调用方又拉一次。
+    const needPtt = !(opts && opts.skipPersonalTt)
+      && S.isOpen === false && S.sessionState === 'ok'
+      && (prevIsOpen !== false
+        || (!S.personalTtLoaded && Date.now() - (S.personalTtAt || 0) > PERSONAL_TT_RETRY_MS));
+    if (needPtt) {
+      loadPersonalTimetable(true).catch(() => {});
+    } else if (S.isOpen !== false && S.personalTt.length) {
+      // 回到开放期 / 登录态变化 → 清掉个人课表，课表恢复用 S.selected
+      S.personalTt = [];
+      S.personalTtLoaded = false;
+      renderTimetable();
+    }
 
     // 时钟：定时开抢的命根子
     S.clock = s.clock || null;
@@ -811,12 +834,10 @@ function initStartWheel() {
   buildWheelCol('wM', 59);
   buildWheelCol('wS', 59);
 
-  // 初值 = 当前时刻（就近到秒）。用户多半是在「现在 + 几分钟」上微调，
-  // 从当前时刻起步比从 00:00:00 起步少拨几十下。
-  const d = new Date();
-  setWheel(WHEELS.wH, d.getHours());
-  setWheel(WHEELS.wM, d.getMinutes());
-  setWheel(WHEELS.wS, d.getSeconds());
+  // 初值 = 00:00:00（2026-12-28 用户要求：定时器一律默认 00:00:00）。
+  setWheel(WHEELS.wH, 0);
+  setWheel(WHEELS.wM, 0);
+  setWheel(WHEELS.wS, 0);
 
   const seg = $('segDay');
   for (const b of seg.querySelectorAll('button')) {
@@ -999,12 +1020,20 @@ function fmtRemain(sec) {
 function tickCountdown() {
   const hint = $('schedHint');
   const sc = S.schedule;
-  // 没有「仍在未来」的定时任务 → 让拨轮的预览接手这条提示（每 200ms 顺带刷新倒计时数字）。
-  // 反之，真跑起来了就让位给 #schedHint —— 两个 note 同时亮着会分不清谁是谁。
-  if (!sc || !sc.start_at || sc.start_at <= serverNow()) {
+  // 只有**确实在跑**的定时任务才接管这条提示（#schedHint 负责数倒计时）。
+  // ⚠️ 判据是「running ∧ 未来」，**不能只是「未来」**：
+  //    `Plan.start_at` 是**落盘的**，点过「开始」再「停止」后、或载入一份带
+  //    未来 start_at 的落盘清单后，`S.schedule.start_at` 依然是一条未来时刻，
+  //    但这一刻根本没在等点。旧代码只按「未来」就点亮 #schedHint，
+  //    而每 3 秒的 refreshState→renderPlan→updateStartBtn→renderStartEcho
+  //    又按拨轮值把 #startEcho 显示出来 —— 两条路径争同一个位置，
+  //    用户看到的就是下面那块「一直跳闪」（2026-12-28 报）。
+  //    running 时才由 #schedHint 独占；其余时刻一律交给拨轮预览。
+  const active = !!(S.running && sc && sc.start_at && sc.start_at > serverNow());
+  if (!active) {
     hint.style.display = 'none';
     hint.innerHTML = '';
-    // 没有定时、或定时时刻已到点：#schedHint 不再抢这条提示，交给拨轮预览。
+    // 没在跑 / 定时时刻已到点：#schedHint 不抢这条提示，交给拨轮预览。
     renderStartEcho(($('startAt') || {}).value || '');
     return;
   }
@@ -1161,6 +1190,8 @@ $('btnPassword').onclick = async () => {
   } catch (e) {
     $('sessionMsg').innerHTML = `<span class="pill err"><span class="dot"></span>${esc(e.message)}</span>`;
     logLine('账号密码登录失败：' + e.message, 'err');
+    // 登录失败后把焦点放回密码框：方便直接改密码重试（自定义「显示密码」按钮也始终常驻）
+    try { $('passInput').focus(); } catch (_) {}
     // ⭐ 失败后把界面拉回与真实会话状态一致的位置：若 init 报「会话失效」，
     //   后端已 detach，这里 refreshState 会把界面切回登录卡（而不是停在空白主界面）。
     await refreshState().catch(() => {});
@@ -1168,6 +1199,20 @@ $('btnPassword').onclick = async () => {
     btn.disabled = false; btn.textContent = '登 录';
   }
 };
+
+// 登录页「显示/隐藏密码」：按钮常驻，切换 input.type，不依赖浏览器原生小眼睛
+$('btnTogglePass').addEventListener('click', (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  const input = $('passInput');
+  const btn = $('btnTogglePass');
+  const show = input.type === 'password';
+  input.type = show ? 'text' : 'password';
+  btn.classList.toggle('on', show);
+  btn.title = show ? '隐藏密码' : '显示密码';
+  btn.setAttribute('aria-label', show ? '隐藏密码' : '显示密码');
+  try { input.focus(); } catch (_) {}
+});
 
 $('btnDrop').onclick = async () => {
   try {
@@ -1809,6 +1854,43 @@ async function loadSelected(force, _retry) {
   }
 }
 
+/* 个人课表：**抢课未开放**时的课表数据源（/api/personal-timetable）。
+ *
+ * 为什么需要它：未开放期教务的「已选课程」接口查不到数据，课表会整片空白；
+ * 但「信息查询 → 个人课表查询」是任何学期都能查的，于是开放期用已选、
+ * 关闭期用个人课表，两条路数据形状一致（后端都转成 ScheduleEntry）。
+ *
+ * ⚠️ 失败退避：/api/state 是 3 秒轮询，若每次都重打教务会把教务打烦。
+ *    所以失败后 `personalTtAt` 记时刻，60 秒内不再自动重试（手动刷新可强拉）。
+ */
+const PERSONAL_TT_RETRY_MS = 60000;
+async function loadPersonalTimetable(force) {
+  if (S.personalTtLoading) return null;
+  if (!force && S.personalTtLoaded) return null;
+  if (!force && Date.now() - (S.personalTtAt || 0) < PERSONAL_TT_RETRY_MS) return null;
+  S.personalTtLoading = true;
+  S.personalTtAt = Date.now();
+  try {
+    const r = await api('GET', '/api/personal-timetable');
+    S.personalTt = r.courses || [];
+    S.personalTtLoaded = true;
+    renderTimetable();
+    if (r.count) {
+      logLine(`选课未开放，课表已从「个人课表查询」读取 ${r.count} 个时段`, 'ok');
+    }
+    return r;
+  } catch (e) {
+    // 未登录/教务不支持时不要打断主流程：课表留空即可，日志说明原因
+    if (e.kind !== 'session_expired') {
+      logLine('读取个人课表失败（课表将留空）：' + e.message, 'warn');
+    }
+    renderTimetable();
+    return null;
+  } finally {
+    S.personalTtLoading = false;
+  }
+}
+
 /* 学生学业情况统计：拉取 + 渲染成表格（放在课程表上方）。 */
 let acadLoading = false;
 
@@ -2153,7 +2235,6 @@ function selItemHtml(c) {
         ${c.xf ? `<span class="xf-badge">${esc(c.xf)}<em>学分</em></span>` : ''}
         ${wonTag}
         ${zixf}
-        ${c.kklxmc ? `<span class="pill"><span class="dot"></span>${esc(c.kklxmc)}</span>` : ''}
         ${jieCount ? `<span class="pill"><span class="dot"></span>${jieCount} 个时段</span>` : ''}
         <span class="dropzone" data-zone="${esc(c.kch_id)}">${dropEntryHtml(c)}</span>
       </div>
@@ -2236,6 +2317,43 @@ $('selList').addEventListener('click', (e) => {
 $('btnReloadSel').onclick = () => loadSelected(true);
 $('btnAcademic').onclick = () => loadAcademic();
 
+// 课表抽屉「刷新」：**先重新判断选课是否开放**，再决定从「已选课程」还是「个人课表查询」拉取。
+$('btnTtRefresh').onclick = async () => {
+  const btn = $('btnTtRefresh');
+  if (!btn || btn.disabled) return;
+  const old = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '刷新中…';
+  try {
+    // ① 真打一次教务，拿到最新的「是否开放」；不能只看 3 秒轮询的旧快照
+    let ir = null;
+    try {
+      ir = await api('POST', '/api/init?force=1');
+    } catch (e) {
+      logLine('判断选课是否开放失败：' + e.message, 'warn');
+    }
+    // ② 同步本地状态（这里跳过自动拉个人课表，由下面显式决定数据源）
+    await refreshState({ skipPersonalTt: true });
+    const isOpen = ir ? !!ir.is_open : (S.isOpen === true);
+    if (ir) S.isOpen = isOpen;   // 以本次真打教务的结果为准，避免渲染仍按旧快照选数据源
+
+    // ③ 按最新开放状态选择数据源
+    if (isOpen) {
+      await loadSelected(true);
+    } else {
+      await loadPersonalTimetable(true);
+    }
+    if (ir) {
+      logLine(`课表已刷新：${isOpen ? '选课已开放 → 从「已选课程」读取' : '选课未开放 → 从「个人课表查询」读取'}`,
+        isOpen ? 'ok' : 'info');
+    }
+    renderTimetable();
+  } finally {
+    btn.disabled = false;
+    btn.textContent = old;
+  }
+};
+
 // ---------- 课表 ----------
 
 const WD_NAMES = { 1: '周一', 2: '周二', 3: '周三', 4: '周四', 5: '周五', 6: '周六', 7: '周日' };
@@ -2307,9 +2425,14 @@ function slotsSig(slots) {
 
 function timetableEntries() {
   const out = [];
-  for (const c of S.selected) {
+  // ⭐ 数据源二选一（2026-12-27）：
+  //   开放期 → S.selected（教务「已选课程」接口）
+  //   未开放 → S.personalTt（教务「个人课表查询」，见 loadPersonalTimetable）
+  //   未开放期已选接口本来就查不到东西，混着画只会重复。
+  const baseCourses = (S.isOpen === false) ? (S.personalTt || []) : S.selected;
+  for (const c of baseCourses) {
     out.push({
-      kind: c.can_drop ? 'won' : 'selected',
+      kind: 'selected',
       key: c.kch_id, kch_id: c.kch_id,
       kcmc: c.kcmc, meta: c.jsxx, addr: c.jxdd_text, slots: c.slots || [],
     });
@@ -2502,9 +2625,18 @@ function renderTimetable() {
     });
 
   if (!entries.length) {
-    wrap.innerHTML = `<div class="empty">${S.selectedLoaded
-      ? (S.weekFilter ? `第 ${S.weekFilter} 周没有课` : '还没有任何课（已选 / 清单都为空）')
-      : '建立会话后自动读取已选课程'}</div>`;
+    let emptyText;
+    if (S.isOpen === false) {
+      // 未开放期：课表来自「个人课表查询」，不再提示「已选为空」
+      emptyText = !S.personalTtLoaded
+        ? '正在从教务「个人课表查询」读取…'
+        : (S.weekFilter ? `第 ${S.weekFilter} 周没有课` : '个人课表查询没有返回课程');
+    } else {
+      emptyText = S.selectedLoaded
+        ? (S.weekFilter ? `第 ${S.weekFilter} 周没有课` : '还没有任何课（已选 / 清单都为空）')
+        : '建立会话后自动读取已选课程';
+    }
+    wrap.innerHTML = `<div class="empty">${emptyText}</div>`;
     $('ttHint').textContent = '';
     return;
   }
@@ -2778,6 +2910,7 @@ function renderTimetable() {
   const nPend = entries.filter((e) => e.kind === 'pending').length;
   $('ttHint').textContent =
     `已抢 ${nWon} · 已选 ${nSel} · 待选 ${nPend} · 共 ${maxJie} 节` +
+    (S.isOpen === false ? ' · 个人课表' : '') +
     (S.mutex.length ? ` · ${S.mutex.length} 对互斥` : '');
 }
 
@@ -3115,20 +3248,41 @@ function renderClassRows(ex) {
 
       // 学分只在**课程**那一层显示（课程名旁边的徽章），教学班这行不再重复 ——
       // 同一门课各班学分一般相同，重复显示只是占地方、把时间/教师挤窄。
+      // 人数进度（2026-12-28 用户要求）：把原来的「可/满」小胶囊换成真正的
+      // 「已选 / 容量」进度条 —— 数字全来自教务教学班接口的 yxzrs / jxbrl，
+      // 与教务页一致；满了（已选 ≥ 容量）整条标红。
+      const cap = Number(j.jxbrl);
+      const selN = Number(j.yxzrs);
+      const hasCap = Number.isFinite(cap) && cap > 0;
+      const capFull = !!j.is_full || (hasCap && Number.isFinite(selN) && selN >= cap);
+      const capPct = hasCap && Number.isFinite(selN)
+        ? Math.max(0, Math.min(100, (selN / cap) * 100)) : 0;
+      const capNear = !capFull && hasCap && capPct >= 90;
+      const capCls = capFull ? 'full' : (capNear ? 'near' : (hasCap ? '' : 'unknown'));
+      const capTitle = hasCap
+        ? `已选 ${selN} / 容量 ${cap}${capFull ? '（已满）' : ''}`
+        : '教务未给出容量';
+      const capHtml = `<span class="cap ${capCls}" title="${esc(capTitle)}">`
+        + `<i class="cap-fill" style="width:${capPct.toFixed(1)}%"></i>`
+        + (hasCap
+            ? `<b>${esc(j.yxzrs)}</b><span class="slash">/${esc(j.jxbrl)}</span>`
+            : `<b>—</b><span class="slash">/—</span>`)
+        + '</span>';
       return `<div class="cls-row">
-        <div class="row" style="align-items:center">
-          <span class="pill ${j.is_full ? 'err' : 'ok'}"><span class="dot"></span>${j.is_full ? '满' : '可'}</span>
-          <span style="flex:1;min-width:0;font-size:12px">
-            <b>${esc(j.sksj_text || j.sksj || '时间待定')}</b>
-            · ${esc(j.teacher_text || j.jsxx || '教师待定')}
-            · ${esc(j.yxzrs)}/${esc(j.jxbrl)}
-            ${j.jxdd_text || j.jxdd ? ' · ' + esc(j.jxdd_text || j.jxdd) : ''}
+        <div class="row cls-main">
+          ${capHtml}
+          <span class="cls-info">
+            <span class="cls-time"><b>${esc(j.sksj_text || j.sksj || '时间待定')}</b></span>
+            <span class="cls-meta">${esc(j.teacher_text || j.jsxx || '教师待定')}
+              ${j.jxdd_text || j.jxdd ? ' · ' + esc(j.jxdd_text || j.jxdd) : ''}</span>
           </span>
-          <button class="tiny ${cls}" data-k="${k}"
-                  title="${esc(tip)}">${esc(label)}</button>
-          ${isInWait(j, kch)
-            ? '<button class="tiny added" data-wk="' + k + '" title="已在蹲课清单里，再点移除">✓ 已蹲</button>'
-            : '<button class="tiny" data-wk="' + k + '" title="蹲这个班的退课名额（按时间轮流发送，不按次数）">+ 蹲</button>'}
+          <span class="cls-btns">
+            <button class="tiny ${cls}" data-k="${k}"
+                    title="${esc(tip)}">${esc(label)}</button>
+            ${isInWait(j, kch)
+              ? '<button class="tiny added" data-wk="' + k + '" title="已在蹲课清单里，再点移除">✓ 已蹲</button>'
+              : '<button class="tiny" data-wk="' + k + '" title="蹲这个班的退课名额（按时间轮流发送，不按次数）">+ 蹲</button>'}
+          </span>
         </div>
         ${warnHtml}
       </div>`;
@@ -3801,6 +3955,15 @@ function renderWaitEcho(start, deadline) {
   }
   el.style.display = '';
   const sStr = start ? `<strong>${start}</strong>` : '（立即）';
+  const deadlineMs = new Date(deadline.replace(/-/g, '/')).getTime();
+  // 2026-12-28：定时器默认 00:00:00 后，结束时刻很可能落在**已经过去**的今天 0 点。
+  // 只比较「结束 > 开始」会放过这种情况，必须单独拦一下，否则点了按钮等于立刻到点结束。
+  if (deadlineMs <= Date.now()) {
+    el.className = 'note warn';
+    el.innerHTML = `⚠ 结束时刻 <strong>${deadline}</strong> 已经过去了。` +
+      '请把「结束」往后拨（或把右边分段改成「明天」）。';
+    return;
+  }
   const ok = !start || (new Date(deadline.replace(/-/g, '/')).getTime()
     > new Date(start.replace(/-/g, '/')).getTime());
   if (!ok) {
@@ -3818,8 +3981,9 @@ function renderWaitEcho(start, deadline) {
    条件：清单非空、未在跑、结束时刻已定且（若设了开始）结束晚于开始。 */
 function updateWaitBtn() {
   const { start, deadline } = waitTimes();
-  const ok = !start || (new Date(deadline.replace(/-/g, '/')).getTime()
-    > new Date(start.replace(/-/g, '/')).getTime());
+  const deadlineMs = deadline ? new Date(deadline.replace(/-/g, '/')).getTime() : 0;
+  const ok = !!deadline && deadlineMs > Date.now()
+    && (!start || deadlineMs > new Date(start.replace(/-/g, '/')).getTime());
   const btn = $('btnStartWait');
   if (btn) btn.disabled = S.waitRunning || S.wait.length === 0 || !deadline || !ok;
 }
@@ -3980,15 +4144,14 @@ function initWaitWheel() {
   buildWheelCol('waitEM', 59, syncWaitAt);
   buildWheelCol('waitES', 59, syncWaitAt);
 
-  // 初值 = 当前时刻（就近到秒），结束默认 = 当前 + 1 小时
-  const d = new Date();
-  const e = new Date(d.getTime() + 3600 * 1000);
-  setWheel(WHEELS.waitSH, d.getHours());
-  setWheel(WHEELS.waitSM, d.getMinutes());
-  setWheel(WHEELS.waitSS, d.getSeconds());
-  setWheel(WHEELS.waitEH, e.getHours());
-  setWheel(WHEELS.waitEM, e.getMinutes());
-  setWheel(WHEELS.waitES, e.getSeconds());
+  // 初值 = 00:00:00（2026-12-28 用户要求：定时器一律默认 00:00:00）。
+  // 结束时刻也置 00:00:00：未拨之前「结束 ≤ 开始」会红字提示，逼用户显式设定。
+  setWheel(WHEELS.waitSH, 0);
+  setWheel(WHEELS.waitSM, 0);
+  setWheel(WHEELS.waitSS, 0);
+  setWheel(WHEELS.waitEH, 0);
+  setWheel(WHEELS.waitEM, 0);
+  setWheel(WHEELS.waitES, 0);
 
   // 间隔档（1s / 0.8s）
   const seg = $('waitIntervalSeg');

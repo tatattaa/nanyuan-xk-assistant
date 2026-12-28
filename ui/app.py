@@ -20,6 +20,7 @@
     GET  /api/classes/snapshot/load  取回上次展开落盘的教学班数据（离线，未开放期用来选班）
     GET  /api/tabs            课程类别 Tab 列表（每个 Tab 独立加密串）
     GET  /api/selected        查已选课程（?cached=1 只读内存缓存，不打教务）
+    GET  /api/personal-timetable  个人课表查询（只读；抢课未开放时课表的数据源）
     GET  /api/academic        学生学业情况统计（只读；课程性质学分对照 + 基础信息）
     POST /api/drop            退课（不可逆；资格由教务定，见 core/drop.py）
     POST /api/conflict        批量判定候选教学班是否与已选/清单时间冲突
@@ -75,6 +76,7 @@ from ui.state import (
     save_classes_snapshot,
     save_courses_bucket,
 )
+from ui.class_prefetch import ClassPrefetcher
 
 logger = logging.getLogger("xk.ui")
 
@@ -349,8 +351,73 @@ def _tab_kklxmc(sess, tab_index: int, kklxdm: str = "") -> str:
     return ""
 
 
+def _class_items(kch_id: str, lst: list) -> list[dict]:
+    """把 `client.query_classes()` 的 `Jxb` 列表转成「教学班 items」。
+
+    这份结构同时用于：`GET /api/classes` 的响应、`classes.json` 的落盘、
+    后台预取落盘 —— 三条路共用一套渲染，绝不能各写一份（否则离线/实时长得不一样）。
+    """
+    items: list[dict] = []
+    for j in lst:
+        entry = build_entry(
+            {
+                "kch_id": kch_id,
+                "kcmc": j.kcmc,
+                "jsxx": j.jsxx,
+                "sksj": j.sksj,
+                "jxdd": j.jxdd,
+                "xf": j.xf,
+                "jxbrs": j.jxbrl,
+                "yxzrs": j.yxzrs,
+                "do_id": j.do_id,
+                "jxb_id": j.jxb_id,
+                "kklxmc": j.kkxymc,
+            },
+            source="pending",
+        )
+        items.append(
+            {
+                "jxb_id": j.jxb_id,
+                "do_id": j.do_id,
+                "kcmc": j.kcmc,
+                "jsxx": j.jsxx,
+                "sksj": j.sksj,
+                "jxdd": j.jxdd,
+                "jxbrl": j.jxbrl,
+                "yxzrs": j.yxzrs,
+                "kxkymc": j.kkxymc,
+                "xf": j.xf,
+                "is_full": j.is_full,
+                # --- 课表与冲突判定用（由 core.schedule 解析，界面不重复实现）---
+                "teacher_text": entry.teacher_text,
+                "sksj_text": entry.sksj_text,
+                "jxdd_text": entry.jxdd_text,
+                "jxdd_list": entry.jxdd,
+                "slots": [s.as_dict() for s in entry.slots],
+            }
+        )
+    return items
+
+
 def create_app() -> FastAPI:
     app = FastAPI(title="南苑抢课助手", version="0.1.0", docs_url="/api/docs")
+
+    # -- 教学班后台预取器（2026-12-28）------------------------------------
+    # 搜索结果一出，就把「本次所有课程的教学班」在后台串行预取并落盘；
+    # 这样未开放期回看时，classes.json 里不会再只有手动点开过的那一两门。
+    # 纯后端行为：不加按钮、不改前端、不阻塞 /api/courses 的响应。
+    prefetch = ClassPrefetcher(
+        get_session=lambda: RUNTIME.session,
+        build_items=_class_items,
+        save_fn=save_classes_snapshot,
+        invalidate_fn=RUNTIME.invalidate_classes_cache,
+        log_fn=lambda msg, level="info": RUNTIME.push_event(
+            Event(type=EventType.LOG, message=msg, extra={"level": level})
+        ),
+        is_busy=lambda: RUNTIME.running,
+    )
+    prefetch.start()
+    app.state.class_prefetch = prefetch
 
     # -- 访问口令校验中间件（2026-10-01）-----------------------------------
     # 开启口令时：所有 /api/* 请求必须带正确口令（X-Access-Key 头或 ?key=），
@@ -765,6 +832,21 @@ def create_app() -> FastAPI:
             if ok:
                 # 摘要缓存作废：下一次 /api/state 就能让「📂 上次数据」按钮立刻亮起来
                 RUNTIME.invalidate_courses_cache()
+        # ⭐ 教学班自动预取（2026-12-28 用户要求）：
+        #    本次搜索命中的课程，后台逐门把「教学班」也抓齐并落盘 —— 这样未开放期
+        #    回看时 classes.json 里不会只剩手动点开过的那一两门。
+        #    同样是「无筛选、有结果」才触发（与课程快照口径一致，避免只取到子集）；
+        #    预取在独立线程串行 + 节流，绝不阻塞本次响应，失败也只记日志。
+        if rows and not filters:
+            try:
+                prefetch.submit(
+                    rows,
+                    tab_index=tab_index,
+                    kklxdm=str(meta.get("kklxdm") or ""),
+                    kklxmc=str(meta.get("kklxmc") or ""),
+                )
+            except Exception:
+                logger.warning("教学班后台预取入队失败（不影响本次搜索）", exc_info=True)
         return {"rows": rows, "meta": meta, "count": len(rows)}
 
     @app.get("/api/courses/snapshot/load")
@@ -832,45 +914,7 @@ def create_app() -> FastAPI:
         except XKError as e:
             raise _fail(e)
 
-        items = []
-        for j in lst:
-            entry = build_entry(
-                {
-                    "kch_id": kch_id,
-                    "kcmc": j.kcmc,
-                    "jsxx": j.jsxx,
-                    "sksj": j.sksj,
-                    "jxdd": j.jxdd,
-                    "xf": j.xf,
-                    "jxbrs": j.jxbrl,
-                    "yxzrs": j.yxzrs,
-                    "do_id": j.do_id,
-                    "jxb_id": j.jxb_id,
-                    "kklxmc": j.kkxymc,
-                },
-                source="pending",
-            )
-            items.append(
-                {
-                    "jxb_id": j.jxb_id,
-                    "do_id": j.do_id,
-                    "kcmc": j.kcmc,
-                    "jsxx": j.jsxx,
-                    "sksj": j.sksj,
-                    "jxdd": j.jxdd,
-                    "jxbrl": j.jxbrl,
-                    "yxzrs": j.yxzrs,
-                    "kxkymc": j.kkxymc,
-                    "xf": j.xf,
-                    "is_full": j.is_full,
-                    # --- 课表与冲突判定用（由 core.schedule 解析，界面不重复实现）---
-                    "teacher_text": entry.teacher_text,
-                    "sksj_text": entry.sksj_text,
-                    "jxdd_text": entry.jxdd_text,
-                    "jxdd_list": entry.jxdd,
-                    "slots": [s.as_dict() for s in entry.slots],
-                }
-            )
+        items = _class_items(kch_id, lst)
         # ⭐ 顺手把这次的教学班结果落盘（2026-10-12 用户要求）。
         #
         # 为什么写在这里而不是让前端另调一个「存一下」的接口：与课程快照同理 ——
@@ -970,6 +1014,34 @@ def create_app() -> FastAPI:
             "rows": rows,
             "cached": False,
             "stale": False,
+        }
+
+    # -- 个人课表查询（选课未开放期用）---------------------------------------
+
+    @app.get("/api/personal-timetable")
+    def personal_timetable(xnm: str = "", xqm: str = ""):
+        """个人课表查询（只读）。
+
+        用途：**抢课未开放时**，教务的「已选课程」接口没有数据，
+        课表改从这里取：`kbcx/xskbcx_cxXsKb.html?gnmkdm=N2151`（信息查询 →
+        个人课表查询）。抢课开放时前端仍用 `/api/selected`，不走这条。
+
+        返回的 `courses` 与 `/api/selected` 同构（ScheduleEntry.as_dict），
+        前端可直接喂给课表渲染，不必区分数据源字段。
+        """
+        sess = RUNTIME.session
+        if not sess:
+            raise HTTPException(400, "尚未建立会话")
+        try:
+            rows = sess.client.query_personal_timetable(xnm, xqm)
+        except XKError as e:
+            raise _fail(e)
+        entries = entries_from_rows(rows, source="selected", page=RUNTIME.index_store())
+        return {
+            "count": len(entries),
+            "courses": [e.as_dict() for e in entries],
+            "rows": rows,
+            "source": "personal-timetable",
         }
 
     # -- 学业情况统计 ---------------------------------------------------------

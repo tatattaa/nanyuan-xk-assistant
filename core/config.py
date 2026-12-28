@@ -20,6 +20,7 @@ from pathlib import Path
 GNMKDM_XK = "N253512"  # 自主选课功能码（三家一致 + 我校实测）
 GNMKDM_XYQK = "N551247"  # 学生学业情况统计查询功能码（2026-10-01 menu 实测）
 GNMKDM_ROSTER = "N255010"  # 选课名单查询功能码（2026-12-23 menu 实测）
+GNMKDM_KB = "N2151"  # 个人课表查询功能码（2026-12-26 menu 实测）
 
 # 登录相关
 PATH_LOGIN_PAGE = "xtgl/login_slogin.html"
@@ -44,6 +45,10 @@ PATH_XYQK_QUERY = "xyyjgl/xyyj_cxXsxyqkglIndex.html"      # 学业情况主查�
 
 # 选课名单查询（2026-12-23 menu 实测，功能码 N255010；信息查询 → 选课名单查询）
 PATH_ROSTER_INDEX = "xkcx/xkmdcx_cxXkmdcxIndex.html"      # 选课名单查询主页面 / 查询接口
+
+# 个人课表查询（2026-12-26 教务菜单实测：gnmkdm=N2151，信息查询 → 个人课表查询）
+PATH_KB_INDEX = "kbcx/xskbcx_cxXskbcxIndex.html"          # 个人课表查询主页面（含学年/学期选择）
+PATH_KB_QUERY = "kbcx/xskbcx_cxXsKb.html"                 # 查询接口（POST xnm/xqm → kbList）
 
 
 # ---------------------------------------------------------------------------
@@ -144,8 +149,9 @@ DEFAULT_PAGE_STEP = 10
 #   do_jxb_id —— 256 位加密串，提交选课时必须用它（不是 jxb_id）
 #   jxbrl     —— 容量（首屏课程列表里硬编码为 0，只有这里才是真值）
 #   yxzrs     —— 已选人数
-# ⚠️ 该接口**不需要** xkkz_xh，但需要 Tab 级的 rwlx / xkly / bklx_id，
-#    这些由「切 Tab 时重新加载 Display 页」下发。
+# ⚠️ 2026-12-28 更正：该接口**必须**额外带 Tab 级的 xkkz_xh（256 位加密串），
+#    否则真实教务只返回裸 "0"。它不在 CLASS_FIELDS 里，由 query_classes 单独补。
+#    另需 Tab 级的 rwlx / xkly / bklx_id（由「切 Tab 时重新加载 Display 页」下发）。
 # ---------------------------------------------------------------------------
 
 CLASS_FIELDS: tuple[str, ...] = (
@@ -222,6 +228,7 @@ class SchoolProfile:
     # 默认值即模块级常量 GNMKDM_XK / GNMKDM_XYQK，向后兼容）。
     gnmkdm_xk: str = GNMKDM_XK
     gnmkdm_xyqk: str = GNMKDM_XYQK
+    gnmkdm_kb: str = GNMKDM_KB
     # 课表节次 → 上下课时间（"HH:MM-HH:MM"）。用户 2026-09-29 提供，2026-10-01 补齐 6、7 节。
     #
     # ⚠️ 编号是**连续**的 1-15，但**相邻编号之间的间隔并不均匀**：5 节 12:00 下课、

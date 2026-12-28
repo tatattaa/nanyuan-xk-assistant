@@ -526,6 +526,30 @@ textarea {
 .gs-item.on { background: rgba(47, 107, 255, .14) !important; color: #1f55c4 !important; font-weight: 700 !important; }
 .gs-ck { color: #2f6feb; font-weight: 700; }
 
+/* ---------- 课表抽屉：周次玻璃选择器 ---------- */
+.tt-week-wrap {
+  min-width: 128px;
+  width: 132px;
+  flex: 0 0 auto;
+}
+#weekFilter { display: none !important; }
+#weekFilterWrap .glass-select-trigger {
+  padding: 7px 11px !important;
+  border-radius: 10px !important;
+  font-size: 12.5px !important;
+}
+#weekFilterPanel {
+  min-width: 150px;
+  max-height: 420px;
+  background: linear-gradient(160deg, rgba(255, 255, 255, .78), rgba(243, 247, 255, .62)) !important;
+  -webkit-backdrop-filter: blur(18px) saturate(165%);
+  backdrop-filter: blur(18px) saturate(165%);
+  border: 1px solid rgba(255, 255, 255, .78) !important;
+  box-shadow: 0 18px 42px rgba(16, 24, 40, .20), inset 0 1px 0 rgba(255, 255, 255, .92) !important;
+}
+/* 课表「刷新」：与其它刷新按钮同一套 .tiny 玻璃样式，只负责靠最右 */
+#btnTtRefresh { margin-left: auto; }
+
 /* ---------- 学分统计（学业情况页）：一级/二级展开都要玻璃透明 ---------- */
 /* 三张统计卡本身也调得更透，让液体背景透上来（默认 .card 的 74% 白在统计区显得发闷） */
 #rosterStats .credit-card {
@@ -587,3 +611,260 @@ textarea {
   background: rgba(120, 160, 255, .12) !important;
 }
 #rosterStats .cc-course { border-bottom-color: rgba(120, 145, 185, .14) !important; }
+
+
+/* ======================================================================
+   侧边栏「圆球式」导航（参考稿：每个入口是一颗独立圆形玻璃球）
+   · 展开态：圆球 + 文字，文字侧滑入
+   · 折叠态：只剩居中的圆球轨道
+   ====================================================================== */
+.app-shell #sidebar {
+  width: 224px;
+  margin: 12px 0 12px 0;
+  border-radius: 0 26px 26px 0;
+  transition: width .22s var(--lg-ease);
+}
+.app-shell #sidebar .nav {
+  gap: 9px;
+  padding: 16px 12px;
+}
+.app-shell #sidebar .nav-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 58px;
+  padding: 6px 12px 6px 6px;
+  border: 0 !important;
+  border-radius: 20px !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  color: #34425a;
+  transform: none !important;
+}
+.app-shell #sidebar .nav-item:hover {
+  background: linear-gradient(90deg, rgba(47, 107, 255, .10), rgba(47, 107, 255, .01)) !important;
+  color: #1f55c4;
+  transform: none !important;
+  box-shadow: none !important;
+}
+/* 圆球本体 */
+.app-shell #sidebar .ni-ico {
+  flex: none;
+  width: 46px;
+  height: 46px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #46556d;
+  background: linear-gradient(160deg, #ffffff 0%, #eef3fb 100%);
+  border: 1px solid rgba(255, 255, 255, .95);
+  box-shadow: 0 6px 16px rgba(16, 24, 40, .12),
+              inset 0 1px 0 #ffffff,
+              inset 0 -2px 4px rgba(16, 24, 40, .05);
+  transition: transform .16s var(--lg-ease), box-shadow .16s var(--lg-ease),
+              background .16s, color .16s;
+}
+.app-shell #sidebar .ni-ico svg { width: 21px; height: 21px; }
+.app-shell #sidebar .nav-item:hover .ni-ico {
+  transform: translateY(-2px);
+  color: #2f6feb;
+  box-shadow: 0 12px 24px rgba(47, 107, 255, .20),
+              inset 0 1px 0 #ffffff;
+}
+.app-shell #sidebar .ni-label {
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: .2px;
+}
+/* 选中：圆球变成蓝色实心球，行底透出淡淡蓝光 */
+.app-shell #sidebar .nav-item.active {
+  background: linear-gradient(90deg, rgba(47, 107, 255, .14), rgba(47, 107, 255, .01)) !important;
+  color: #1f55c4;
+  box-shadow: none !important;
+}
+.app-shell #sidebar .nav-item.active:hover {
+  background: linear-gradient(90deg, rgba(47, 107, 255, .14), rgba(47, 107, 255, .01)) !important;
+}
+.app-shell #sidebar .nav-item.active .ni-ico {
+  color: #ffffff;
+  border-color: rgba(255, 255, 255, .55);
+  background: linear-gradient(160deg, #5f97ff 0%, #2f6feb 100%);
+  box-shadow: 0 10px 22px rgba(47, 107, 255, .42),
+              inset 0 1px 0 rgba(255, 255, 255, .55);
+}
+.app-shell #sidebar .nav-item.active .ni-label { color: #1f55c4; font-weight: 700; }
+/* 角标贴在圆球右上角 */
+.app-shell #sidebar .ni-badge {
+  position: absolute;
+  left: 38px;
+  top: 4px;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 5px;
+  font-size: 10.5px;
+  border: 2px solid #ffffff;
+  box-shadow: 0 2px 6px rgba(229, 72, 77, .35);
+}
+
+/* 底部头像也做成一颗圆球 */
+.app-shell #sidebar .sidebar-foot { padding: 14px 10px; }
+.app-shell #sidebar .sf-user { padding: 4px; border-radius: 16px; }
+.app-shell #sidebar .sf-avatar {
+  width: 40px;
+  height: 40px;
+  border: 1px solid rgba(255, 255, 255, .9);
+  box-shadow: 0 8px 18px rgba(47, 107, 255, .34),
+              inset 0 1px 0 rgba(255, 255, 255, .45);
+}
+
+/* ---------- 折叠态：圆球轨道 ---------- */
+.app-shell.collapsed #sidebar { width: 84px; }
+.app-shell.collapsed #sidebar .nav {
+  padding: 16px 8px;
+  gap: 10px;
+  align-items: center;
+}
+.app-shell.collapsed #sidebar .nav-item {
+  width: 100%;
+  min-height: 58px;
+  padding: 0;
+  gap: 0;
+  justify-content: center;
+  border-radius: 50% !important;
+}
+.app-shell.collapsed #sidebar .ni-ico { width: 48px; height: 48px; }
+.app-shell.collapsed #sidebar .ni-ico svg { width: 22px; height: 22px; }
+.app-shell.collapsed #sidebar .ni-badge {
+  left: 50%;
+  margin-left: 10px;
+  top: 5px;
+}
+.app-shell.collapsed #sidebar .sidebar-foot { padding: 12px 8px; }
+.app-shell.collapsed #sidebar .sf-user {
+  width: 54px;
+  height: 54px;
+  margin: 0 auto;
+  padding: 0;
+  justify-content: center;
+}
+
+
+/* ======================================================================
+   侧边栏「去卡片、留按钮」：去掉玻璃底板，圆球按钮浮动在页面背景上
+   ====================================================================== */
+.app-shell #sidebar {
+  background: transparent !important;
+  border: 0 !important;
+  box-shadow: none !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+.app-shell #sidebar .sidebar-foot {
+  border-top: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+}
+
+/* 头像不动：导航按钮组在剩余空间里竖向居中 */
+.app-shell #sidebar .nav {
+  justify-content: center;
+  justify-content: safe center;
+}
+
+/* 圆球按钮改成玻璃透明，和侧栏透明底子同一套材质 */
+.app-shell #sidebar .nav-item,
+.app-shell #sidebar .nav-item:hover,
+.app-shell #sidebar .nav-item.active,
+.app-shell #sidebar .nav-item.active:hover {
+  background: transparent !important;
+  box-shadow: none !important;
+}
+.app-shell #sidebar .ni-ico {
+  background: linear-gradient(160deg, rgba(255, 255, 255, .55), rgba(255, 255, 255, .20)) !important;
+  border-color: rgba(255, 255, 255, .65) !important;
+  box-shadow: 0 6px 16px rgba(16, 24, 40, .08),
+              inset 0 1px 0 rgba(255, 255, 255, .75) !important;
+  -webkit-backdrop-filter: blur(8px) saturate(150%);
+  backdrop-filter: blur(8px) saturate(150%);
+}
+.app-shell #sidebar .nav-item:hover .ni-ico {
+  background: linear-gradient(160deg, rgba(255, 255, 255, .72), rgba(255, 255, 255, .38)) !important;
+  border-color: rgba(255, 255, 255, .90) !important;
+  box-shadow: 0 10px 22px rgba(16, 24, 40, .12) !important;
+}
+.app-shell #sidebar .nav-item.active .ni-ico {
+  background: linear-gradient(160deg, rgba(120, 168, 255, .34), rgba(47, 111, 235, .20)) !important;
+  border-color: rgba(255, 255, 255, .60) !important;
+  color: #ffffff !important;
+  text-shadow: 0 1px 2px rgba(31, 85, 196, .35);
+  box-shadow: 0 8px 20px rgba(47, 107, 255, .18),
+              inset 0 1px 0 rgba(255, 255, 255, .55) !important;
+  -webkit-backdrop-filter: blur(8px) saturate(150%);
+  backdrop-filter: blur(8px) saturate(150%);
+}
+
+/* ======================================================================
+   展开 / 收起过渡动画：宽度、内边距、文字与圆球一起平滑变化
+   ====================================================================== */
+.app-shell #sidebar {
+  transition: width .28s cubic-bezier(.22, 1, .36, 1),
+              background-color .2s ease, box-shadow .2s ease !important;
+  will-change: width;
+}
+.app-shell #sidebar .nav {
+  transition: padding .28s cubic-bezier(.22, 1, .36, 1), gap .28s cubic-bezier(.22, 1, .36, 1) !important;
+}
+.app-shell #sidebar .nav-item {
+  transition: padding .26s cubic-bezier(.22, 1, .36, 1),
+              gap .26s cubic-bezier(.22, 1, .36, 1),
+              background .18s ease, color .18s ease, border-radius .26s ease !important;
+}
+.app-shell #sidebar .ni-label {
+  max-width: 160px;
+  opacity: 1;
+  transform: translateX(0);
+  overflow: hidden;
+  white-space: nowrap;
+  transition: opacity .16s ease,
+              transform .24s cubic-bezier(.22, 1, .36, 1),
+              max-width .28s cubic-bezier(.22, 1, .36, 1) !important;
+}
+.app-shell.collapsed #sidebar .ni-label {
+  display: block !important;
+  width: 0 !important;
+  max-width: 0 !important;
+  opacity: 0 !important;
+  transform: translateX(-10px) !important;
+  pointer-events: none;
+}
+.app-shell #sidebar .ni-ico {
+  transition: transform .2s cubic-bezier(.22, 1, .36, 1),
+              background .18s ease, color .18s ease,
+              width .26s cubic-bezier(.22, 1, .36, 1),
+              height .26s cubic-bezier(.22, 1, .36, 1),
+              border-radius .26s ease, box-shadow .18s ease !important;
+}
+.app-shell #sidebar .sidebar-foot {
+  transition: padding .26s cubic-bezier(.22, 1, .36, 1) !important;
+}
+.app-shell #sidebar .sf-user {
+  transition: width .26s cubic-bezier(.22, 1, .36, 1),
+              height .26s cubic-bezier(.22, 1, .36, 1),
+              padding .26s cubic-bezier(.22, 1, .36, 1) !important;
+}
+.app-shell #sidebar .sf-avatar {
+  transition: width .26s cubic-bezier(.22, 1, .36, 1),
+              height .26s cubic-bezier(.22, 1, .36, 1),
+              opacity .16s ease !important;
+}
+.app-shell #sidebar .sf-logout {
+  transition: opacity .16s ease, visibility .16s ease,
+              width .26s cubic-bezier(.22, 1, .36, 1),
+              height .26s cubic-bezier(.22, 1, .36, 1) !important;
+}

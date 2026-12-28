@@ -214,6 +214,10 @@ class _Handler(BaseHTTPRequestHandler):
     #:   {"kcxzList":[{KCXZMC,KCXZDM,XXXF,RN}], "items":[学生行...]}
     #: 有它就优先回放（模块 N551247 平时没被选课抓包覆盖，靠这份文件离线可看）。
     academic: dict | None = None
+    #: 个人课表查询的离线数据（可选）。放在抓包目录下的 personal_timetable.json：
+    #:   {"kbList":[{xqj,jcs,zcd,kcmc,xm,cdmc,...}], "xnm":"2026", "xqm":"3"}
+    #: 选课抓包只覆盖 N253512，个人课表（N2151）不在里面，靠这份文件离线可看。
+    personal: dict | None = None
     hits = {"exact": 0, "relaxed": 0, "nofilter": 0, "miss": 0, "write": 0, "stub": 0, "academic": 0}
 
     def log_message(self, fmt, *args):  # 静音默认访问日志（用我们自己的）
@@ -298,6 +302,30 @@ class _Handler(BaseHTTPRequestHandler):
                     ensure_ascii=False), "academic")
                 return
 
+        # 个人课表查询（模块 N2151，选课抓包不覆盖）：有 personal_timetable.json 就回放。
+        if self.personal is not None:
+            if "xskbcx_cxXsKb.html" in path:
+                rows = self.personal.get("kbList", [])
+                self.hits["stub"] += 1
+                logger.info("[personal] %s %s → 个人课表 %d 个时段", method, path, len(rows))
+                self._reply(200, json.dumps(
+                    {"kbList": rows}, ensure_ascii=False), "personal")
+                return
+            if "xskbcx_cxXskbcxIndex.html" in path:
+                xnm = self.personal.get("xnm", "")
+                xqm = self.personal.get("xqm", "")
+                self.hits["stub"] += 1
+                logger.info("[personal] %s %s → 个人课表页（xnm=%s xqm=%s）",
+                            method, path, xnm, xqm)
+                html = (
+                    '<html><body>'
+                    f'<input type="hidden" name="xnm" value="{xnm}"/>'
+                    f'<input type="hidden" name="xqm" value="{xqm}"/>'
+                    '</body></html>'
+                )
+                self._reply(200, html, "personal")
+                return
+
         entry, tier = self.store.match(method, self.path, body)
         if entry:
             self.hits[tier] += 1
@@ -348,6 +376,16 @@ def start_mock(capture_dir: str | Path, host: str = "127.0.0.1", port: int = 0):
 
     Handler.store = store
     Handler.academic = academic
+    personal = None
+    pf = Path(capture_dir) / "personal_timetable.json"
+    if pf.exists():
+        try:
+            personal = json.loads(pf.read_text(encoding="utf-8"))
+            logger.info("mock 装载个人课表数据：%s（%d 个时段）",
+                        pf, len(personal.get("kbList", [])))
+        except Exception:
+            logger.exception("个人课表数据加载失败，忽略：%s", pf)
+    Handler.personal = personal
     httpd = ThreadingHTTPServer((host, port), Handler)
     httpd.daemon_threads = True
     t = threading.Thread(target=httpd.serve_forever, name="mock-jwxt", daemon=True)

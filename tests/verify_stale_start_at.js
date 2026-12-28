@@ -209,6 +209,10 @@ const PROBE = `(() => {
       return false;
     }
     check('前置：页面加载完成（清单 2 项已进页面）', await load());
+    // 切到「抢课清单」页：开抢时刻控件在此页，若该页 display:none，
+    // PROBE 的 offsetParent 判据会假阴性（页面本身在另一个 nav 页）。
+    await ev(`(() => { const b=document.querySelector('.nav-item[data-page="plan"]'); if(b) b.click(); return true; })()`);
+    await sleep(200);
 
     const P0 = await ev(PROBE);
     console.log(`   页面视角：planLen=${P0.planLen} schedule.start_at=${P0.schedStartAt}`
@@ -296,3 +300,4 @@ const PROBE = `(() => {
     process.exit(0);
   }
 })();
+

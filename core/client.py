@@ -16,6 +16,7 @@ import logging
 import re
 import time
 from dataclasses import dataclass, field
+from enum import Enum
 from html.parser import HTMLParser
 
 from core.clock import ServerClock
@@ -35,6 +36,8 @@ from core.config import (
     PATH_COURSE_LIST,
     PATH_INDEX_MENU,
     PATH_INDEX_USERINFO,
+    PATH_KB_INDEX,
+    PATH_KB_QUERY,
     PATH_SELECTED,
     PATH_SUBMIT,
     PATH_XK_DISPLAY,
@@ -196,19 +199,46 @@ class _IdValueParser(HTMLParser):
             self.by_id.setdefault(_id, a.get("value", ""))
 
 
-def page_is_open(text: str, hidden: dict[str, str]) -> bool:
-    """选课首页（Index）这一次响应是否处于「已开放」状态。
+class OpenState(str, Enum):
+    """选课首页这一次响应所处的三种状态。
+
+    为什么必须三态：旧版 `page_is_open()` 是布尔函数，最后一个分支写成
+    `return not ("不属于..." in text)` —— 于是**页面上根本没有 `iskxk` 字段时
+    默认返回 True（已开放）**。查课阶段/页面改版都会出现「字段缺失」，
+    此时把 UNKNOWN 当成 OPEN，会让上层误以为可以提交，日志也把
+    「教务没开」说成「本地闸门」，这正是这次误判的根。
+    """
+
+    OPEN = "open"          # iskxk=1，选课上下文齐全
+    CLOSED = "closed"      # iskxk=0 或页面明确提示「不属于选课阶段」
+    UNKNOWN = "unknown"    # 字段缺失/页面异常 —— 绝不默认 OPEN
+
+    def __bool__(self) -> bool:  # 兼容旧布尔用法，但 UNKNOWN 按 False 处理
+        return self is OpenState.OPEN
+
+
+def page_is_open(text: str, hidden: dict[str, str]) -> OpenState:
+    """选课首页（Index）这一次响应处于「已开放 / 未开放 / 未知」哪一态。
 
     权威判据是隐藏域 `iskxk`：关闭期页面里 `iskxk=0`，且 `xkkz_id` / `xkxnm` 等
     选课上下文**整个消失**（只剩 21 个通用隐藏域）。中文提示语只作兜底 ——
     提示语文案可能随教务版本变化，标志位更稳。
 
+    ⚠️ 三态：`iskxk` 缺失时返回 `UNKNOWN`（而不是旧版的默认 True）。
+    「不知道」就必须按「还没开放」处理，宁可多等一轮，也不能盲发请求。
+
     抽成模块级纯函数，是为了让 `init()` 与 `ping()` 用**同一套判据** ——
     两边各写一遍迟早会分叉，届时「探活说已开放、init 说没开放」会自相矛盾。
     """
-    if hidden.get("iskxk") == "0":
-        return False
-    return not ("不属于选课阶段" in text or "不在选课时间" in text)
+    # 提示语先判：即便 iskxk=1，只要页面明确说未开放，也按关闭处理（保守）。
+    if "不属于选课阶段" in text or "不在选课时间" in text or "当前未开放选课" in text:
+        return OpenState.CLOSED
+    iskxk = (hidden.get("iskxk") or "").strip()
+    if iskxk == "0":
+        return OpenState.CLOSED
+    if iskxk == "1":
+        return OpenState.OPEN
+    return OpenState.UNKNOWN
 
 
 def parse_hidden_inputs(html: str) -> dict[str, str]:
@@ -308,7 +338,13 @@ class ZfClient:
     # 核心函数 2 / 4：init
     # -------------------------------------------------------------------
 
-    def init(self, force: bool = False) -> dict[str, str]:
+    #: 能力标记：`init()` 支持 `prefer_kklxdm`（预热期「只热备命中 Tab」用）。
+    #: 引擎据此决定要不要传这个关键字 —— 测试里的假客户端没有它也能照常工作。
+    supports_prefer_tab = True
+
+    def init(
+        self, force: bool = False, *, prefer_kklxdm: str | None = None
+    ) -> dict[str, str]:
         """初始化选课上下文。两步走，结果缓存进 self.store。
 
         步骤 1：GET  Index 页（带 gnmkdm + layout）→ 抽隐藏域
@@ -316,6 +352,9 @@ class ZfClient:
 
         Display 第二步的 body 需带 xkkz_id；若 Index 没给出（未开放期），
         则用 gnmkdm 值兜底（我校实测该调用不报错，返回框架页）。
+
+        `prefer_kklxdm`：步骤 2 指定优先热备哪个课程类别 Tab。预热期把它设成
+        「清单命中的 Tab」，就不用先白切一次第一个 Tab（~0.5s 的 Display 加载）。
         """
         if self._inited and not force:
             return self.store
@@ -367,14 +406,21 @@ class ZfClient:
             )
 
         # 未开放期检查。
-        # 权威判据是隐藏域 iskxk（见 page_is_open 的说明）。
-        if not page_is_open(r1.text, hidden1):
-            self.store["_open"] = "0"
+        # 权威判据是隐藏域 iskxk（见 page_is_open 的说明）；三态里只有 OPEN
+        # 才允许继续加载 Display / 发选课请求，UNKNOWN 与 CLOSED 一样按未开放处理。
+        open_state = page_is_open(r1.text, hidden1)
+        self.store["_open"] = {
+            OpenState.OPEN: "1",
+            OpenState.CLOSED: "0",
+            OpenState.UNKNOWN: "?",
+        }[open_state]
+        if open_state is not OpenState.OPEN:
             self._inited = True
             logger.warning(
-                "当前不属于选课阶段（iskxk=%s）；已缓存 Index 参数，但无选课上下文。"
-                "学分/课程 Tab 等依赖选课上下文的字段本次均不可用。",
+                "当前不属于选课阶段（iskxk=%s，open_state=%s）；已缓存 Index 参数，"
+                "但无选课上下文。学分/课程 Tab 等依赖选课上下文的字段本次均不可用。",
                 self.store.get("iskxk", "缺失"),
+                open_state.value,
             )
             return self.store
 
@@ -392,7 +438,23 @@ class ZfClient:
             )
             return self.store
 
-        self.switch_tab(new_tabs[0])
+        # ⭐ 预热期「只热备命中 Tab」：按清单里的 kklxdm 直取，省掉一次无谓的
+        #    Display 加载（2026-12-28 实测：清单只有 09 特殊课程，却白备了 01 主修，
+        #    多花 ~0.5s）。找不到对应 Tab 就退回第一个，行为与旧版完全一致。
+        tab0 = new_tabs[0]
+        if prefer_kklxdm:
+            for _t in new_tabs:
+                if _t.kklxdm == prefer_kklxdm:
+                    tab0 = _t
+                    break
+            if tab0 is not new_tabs[0]:
+                logger.info(
+                    "init 步骤2：按清单热备 Tab → [%s] %s（跳过 %s）",
+                    tab0.kklxdm,
+                    tab0.name,
+                    new_tabs[0].name,
+                )
+        self.switch_tab(tab0)
         self.store["_open"] = "1"
         self._inited = True
         return self.store
@@ -485,8 +547,10 @@ class ZfClient:
         # 探活要「快给结论」：卡住时宁可让界面早点显示连不上，也别挂着
         r = self.http.get(url, expect_states=(FailureKind.NOT_OPEN,), timeout=TIMEOUT_QUICK)
         hidden = parse_hidden_inputs(r.text)
+        state = page_is_open(r.text, hidden)
         return {
-            "is_open": page_is_open(r.text, hidden),
+            "is_open": bool(state),
+            "open_state": state.value,
             "bytes": len(r.text),
         }
 
@@ -607,6 +671,16 @@ class ZfClient:
     def is_open(self) -> bool:
         """选课是否已开放（由 init 判定）。"""
         return self.store.get("_open") == "1"
+
+    @property
+    def open_state(self) -> OpenState:
+        """三态视图：store 里 `_open` 为 "1"/"0"/"?" 分别对应 OPEN/CLOSED/UNKNOWN。"""
+        value = self.store.get("_open")
+        if value == "1":
+            return OpenState.OPEN
+        if value == "0":
+            return OpenState.CLOSED
+        return OpenState.UNKNOWN
 
     @property
     def store_age_s(self) -> float | None:
@@ -883,8 +957,15 @@ class ZfClient:
     ) -> list[Jxb]:
         """查某课程的教学班（只读）。返回带 do_id 的教学班列表。
 
-        2026-09-29 实测：46 个字段（见 config.CLASS_FIELDS），不需要 xkkz_xh，
-        但需要 Tab 级的 rwlx / xkly / bklx_id —— 所以先 `_ensure_tab()` 对齐 Tab。
+        2026-12-28 实测（真实教务·查课阶段）：`CLASS_FIELDS` 之外**还必须带
+        Tab 级的 `xkkz_xh`（256 位加密串）**，否则服务端直接返回裸 `"0"`
+        （前端对应 `$.alert("(JS-1)"+msg_jgfffw)`，即“警告：你正在非法访问！”）。
+        旧注释「该接口不需要 xkkz_xh」是拿 2026-09-29 的**空 xkkz_xh 样本**
+        得出的误判，已纠正。
+
+        同时需要 Tab 级的 rwlx / xkly / bklx_id —— 所以先 `_ensure_tab()` 对齐 Tab。
+        ⚠️ 不要为了“保险”把 `xkly` 强改成 0：实测 `xkly=1` 才是该 Tab 的正确值，
+        强改 0 反而同样返回 `"0"`。
 
         `cxbj` / `fxbj` 来自课程列表行的同名字段（重修标记 / 辅修标记），
         传错会导致服务端按错误视角返回。
@@ -916,6 +997,11 @@ class ZfClient:
         # Tab 级兜底覆盖
         body["kklxdm"] = tb.kklxdm
         body["xkkz_id"] = tb.xkkz_id
+        # ⭐ 关键：必须带 Tab 的加密串，缺了服务端只回裸 "0"
+        # 空串时不塞该键：2026-09-29 的旧抓包就是空值样本，回放/兼容要能对上；
+        # 真实选课页的 Tab 一定有 256 位 xkkz_xh，正常路径必定带上。
+        if tb.xkkz_xh:
+            body["xkkz_xh"] = tb.xkkz_xh
         if tb.njdm_id:
             body["njdm_id"] = tb.njdm_id
         if tb.zyh_id:
@@ -1010,6 +1096,132 @@ class ZfClient:
             return rows
         logger.warning("query_selected：返回非列表 %s", resp.text[:120])
         return []
+
+    # -------------------------------------------------------------------
+    # 个人课表查询（独立模块 N2151，与选课 N253512 无关）
+    # -------------------------------------------------------------------
+
+    #: 前端显示用的学期（1/2/3）→ 正方课表接口的内码（3/12/16）。
+    _KB_TERM_CODE = {"1": "3", "2": "12", "3": "16"}
+
+    def resolve_kb_term(self) -> tuple[str, str]:
+        """取个人课表查询需要的 `(xnm, xqm)`。
+
+        优先级：选课上下文 `xkxnm/xkxqm` → 通用隐藏域 `xnm/xqm` →
+        Index 页解析出的 `credit.year / credit.term`
+        （`2026-2027` + `1` → `2026` + `3`）。
+        未开放期 `xkxnm/xkxqm` 会消失，但 `xkxnmc/xkxqmc` 通常还在，
+        所以 credit 这条兜底就是为关闭期准备的。
+        """
+        xnm = (self.store.get("xkxnm") or self.store.get("xnm") or "").strip()
+        xqm = (self.store.get("xkxqm") or self.store.get("xqm") or "").strip()
+        if not xnm:
+            year = (self.credit.year or "").strip()
+            if year:
+                xnm = year.split("-")[0].strip()
+        if xqm in self._KB_TERM_CODE:
+            xqm = self._KB_TERM_CODE[xqm]
+        if not xnm or not xqm:
+            # 最后兜底：打开个人课表查询页，取 <select id="xnm/xqm"> 的默认选中项。
+            # 未开放期 credit 也可能解析不到，这一页是最后的可靠来源。
+            try:
+                page = self.http.get(
+                    self.school.url(PATH_KB_INDEX, gnmkdm=self.school.gnmkdm_kb),
+                    timeout=TIMEOUT_QUICK,
+                )
+                html = page.text or ""
+                hid = parse_hidden_inputs(html)
+                xnm = xnm or (hid.get("xnm") or hid.get("xkxnm") or "").strip()
+                xqm = xqm or (hid.get("xqm") or hid.get("xkxqm") or "").strip()
+                if not xnm or not xqm:
+                    def _selected(sid: str) -> str:
+                        m = re.search(
+                            rf'<select[^>]*id="{sid}".*?</select>', html, re.S | re.I
+                        )
+                        if not m:
+                            return ""
+                        block = m.group(0)
+                        s = re.search(
+                            r'<option[^>]*\bselected\b[^>]*value="([^"]*)"', block, re.I
+                        ) or re.search(
+                            r'<option[^>]*value="([^"]*)"[^>]*\bselected\b', block, re.I
+                        )
+                        return (s.group(1) if s else "").strip()
+                    xnm = xnm or _selected("xnm")
+                    xqm = xqm or _selected("xqm")
+                if xqm in self._KB_TERM_CODE:
+                    xqm = self._KB_TERM_CODE[xqm]
+            except XKError:
+                pass
+        if not xnm or not xqm:
+            raise XKError(
+                FailureKind.UNKNOWN,
+                "无法确定当前学年/学期，个人课表查询需要 xnm/xqm 参数",
+            )
+        return xnm, xqm
+
+    def query_personal_timetable(self, xnm: str = "", xqm: str = "") -> list[dict]:
+        """查「个人课表」（只读，零副作用）。
+
+        教务菜单：信息查询 → 个人课表查询（快捷码 `N2151`）。
+        主查询接口 `POST kbcx/xskbcx_cxXsKb.html?gnmkdm=N2151`，
+        body 只需 `xnm/xqm`，返回 `{"kbList":[...], "xsxx":{...}}`；
+        `kbList` 每行长这样（正方标准字段）：
+
+            xqj  —— 星期几（1=周一 … 7=周日）
+            jcs  —— 节次（"1-2" / "3-5" / "6"）
+            zcd  —— 周次（"1-16周" / "1-8,10-16周"）
+            kcmc —— 课程名
+            xm   —— 教师姓名（多人用 , 分隔）
+            cdmc —— 上课地点
+            kch  —— 课程号（部分版本没有）
+
+        这里把它翻译成项目内部统一的“已选行”字段（sksj/jxdd/jsxx/…），
+        再交给 `core.schedule.build_entry` 解析时段，前端课表零改动即可复用。
+        """
+        self.init()
+        xnm, xqm = (xnm.strip(), xqm.strip()) if (xnm and xqm) else self.resolve_kb_term()
+        url = self.school.url(PATH_KB_QUERY, gnmkdm=self.school.gnmkdm_kb)
+        resp = self.http.post(url, {"xnm": xnm, "xqm": xqm}, timeout=TIMEOUT_NORMAL)
+        data = resp.json_or_none()
+        kb_list = []
+        if isinstance(data, dict):
+            kb_list = data.get("kbList") or []
+        elif isinstance(data, list):
+            kb_list = data
+        if not isinstance(kb_list, list):
+            logger.warning("query_personal_timetable：返回非列表 %s", resp.text[:160])
+            return []
+
+        wd = {"1": "一", "2": "二", "3": "三", "4": "四", "5": "五", "6": "六", "7": "日"}
+        rows: list[dict] = []
+        for it in kb_list:
+            if not isinstance(it, dict):
+                continue
+            xqj = str(it.get("xqj") or "").strip()
+            jcs = str(it.get("jcs") or "").strip()
+            zcd = str(it.get("zcd") or "").strip()
+            if not xqj or not jcs:
+                continue
+            # 拼成 core.schedule.parse_sksj 认识的原文：星期三第3-5节{1-16周}
+            sksj = f"星期{wd.get(xqj, xqj)}第{jcs.replace('节', '')}节"
+            if zcd:
+                sksj += "{" + zcd.replace("周", "") + "周}"
+            name = str(it.get("xm") or it.get("jsxx") or "").strip()
+            rows.append(
+                {
+                    "kch_id": str(it.get("kch") or it.get("kch_id") or ""),
+                    "kch": str(it.get("kch") or ""),
+                    "kcmc": str(it.get("kcmc") or ""),
+                    # 统一成 `工号/姓名/职称` 的 jsxx 格式，parse_teachers 才取得到姓名
+                    "jsxx": f"/{name}/" if name else "",
+                    "sksj": sksj,
+                    "jxdd": str(it.get("cdmc") or ""),
+                    "xf": str(it.get("xf") or ""),
+                }
+            )
+        logger.info("query_personal_timetable(%s-%s)：%d 个时段", xnm, xqm, len(rows))
+        return rows
 
     # -------------------------------------------------------------------
     # 学生学业情况统计查询（独立模块 N551247，与选课 N253512 无关）
@@ -1284,6 +1496,9 @@ class ZfClient:
                 "flag": "",
                 "msg": "当前不属于选课阶段",
                 "kind": FailureKind.NOT_OPEN,
+                # 区分「请求根本没发」与「服务端回未开放」：上层据此决定
+                # 是否重抓上下文、以及日志里该说哪一句（避免把教务没开说成本地闸门）。
+                "source": "local_gate",
             }
 
         url = self.school.url(PATH_SUBMIT)
@@ -1338,7 +1553,13 @@ class ZfClient:
         if not isinstance(data, dict):
             # 非 JSON：可能是加密串错误或 HTML
             kind = _classify_plain(resp)
-            return {"success": False, "flag": "", "msg": resp.text[:200], "kind": kind}
+            return {
+                "success": False,
+                "flag": "",
+                "msg": resp.text[:200],
+                "kind": kind,
+                "source": "server_body",
+            }
 
         flag = str(data.get("flag", ""))
         msg = str(data.get("msg") or "")
@@ -1364,6 +1585,7 @@ class ZfClient:
             "msg": msg,
             "kind": kind,
             "full_info": info,
+            "source": "server_body",
         }
 
     def cancel(self, kch_id: str, do_id: str) -> dict:

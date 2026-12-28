@@ -60,6 +60,7 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from enum import Enum
 
@@ -218,8 +219,10 @@ CONTEXT_MAX_AGE_S = 45.0
 
 #: ⭐ **轮流发送**模式下的未开放耐心（秒）。
 #:
-#: 为什么不能一次就判死：`submit()` 的 NOT_OPEN 是本地闸门给的（一个请求都没发），
-#: 只说明「我们手里的上下文还**认为**没开放」，而教务很可能就在这一刻刚开放。
+#: 为什么不能一次就判死：`submit()` 的 NOT_OPEN 现在由 `source` 区分 ——
+#: `local_gate` 是本地闸门给的（一个请求都没发），`server_body` 是教务在响应里
+#: 明确回了「未开放」。前者说明「手里的上下文还**认为**没开放」，后者说明
+#: 教务确实还没开；两种都可能在这一刻刚开放，所以都不能一次判死。
 #: 判死等于把「卡在开放瞬间」这种情况整项丢掉 —— 而那恰恰是最常见的一种失手：
 #: 用户提前一段时间点了「开始抢课」，教务到点才开。
 #:
@@ -259,20 +262,25 @@ def not_open_grace_for_mode(mode: object) -> float:
             if normalize_retry_mode(mode) == RETRY_ROUND_ROBIN
             else SERIAL_NOT_OPEN_GRACE_S)
 
-#: ⭐ **预热相尾段**（2026-10-13 用户要求）：「最后 3 秒固定 1 秒」。
+#: ⭐ **预热相尾段**（2026-10-13 用户要求「最后 3 秒固定 1 秒」；
+#:   2026-12-28 用户要求「做 1/2/3」后加密为「最后 5 秒 250ms 一轮」）。
 #:
 #: 预热相本身是**退避**的（`Plan::warmup_interval_ms` 1.5 s → ×`warmup_backoff` 1.5
 #: → 封顶 `warmup_max_interval_ms` 8 s），退避的理由是「开放前教学班查不到，
 #: 密集轮询既无收益又招眼」。但那个理由**在 T0 附近不成立**：
 #: 教务常常就在开抢那一刻才开放，而封顶 8 秒会让「最后一次采样」落在 T0−8 s 附近 ——
 #: 到点开火时手里那份上下文还是 8 秒前的，甚至一次都没探到已经开放。
-#: 所以在最后这几秒改成固定 1 秒（与开火后 `_tick_submit` 的 NOT_OPEN 重抓同节拍），
-#: 让「T0 前」与「T0 后」的探测粒度接得上。
+#: 所以在最后这几秒改成固定加密节拍，让「T0 前」与「T0 后」的探测粒度接得上。
 #:
-#: ⚠️ 只在这几秒内加密 —— 未开放期多花的请求极其有限（约 3 个 GET），
+#: ⭐ 2026-12-28 实测结论：1 秒节拍 + 一次 Index GET 的往返，使「发现已开放」
+#:    最坏要 ~2 s（13:00:00 那次还没开、13:00:02 才探到）。改为最后 5 秒每
+#:    250 ms 一轮后，发现延迟的下界从「最多 1 s 的等」压到「约一次 RTT」。
+#:    250 ms 已明显小于单发 Index 的往返（~0.3–0.6 s），再密也只是排在 RTT 后面。
+#:
+#: ⚠️ 只在这几秒内加密 —— 未开放期多花的请求极其有限（约 20 个 GET），
 #:    不会变成「整段预热相都在密集轮询」。
-PREWARM_TAIL_S = 3.0
-PREWARM_TAIL_INTERVAL_S = 1.0
+PREWARM_TAIL_S = 5.0
+PREWARM_TAIL_INTERVAL_S = 0.25
 
 #: 「未开放」每一轮重抓上下文之间的等待（秒）。
 #:
@@ -504,7 +512,13 @@ class GrabbingRunner:
         # 直接把上午那份上下文原样返回 —— 那正是「上午建会话 → 下午一键抢课
         # 100% 全灭」的根因。这里宁可多花 2 个请求，也要拿到当下这一刻的上下文。
         try:
-            self._grab_context(force=True, reason="计划开始")
+            # ⭐ 计划开始这次也带上「清单命中的 Tab」，与预热相同口径：
+            #    否则一上来先白备第一个 Tab，等预热再切过去，白花一次 Display 加载。
+            self._grab_context(
+                force=True,
+                reason="计划开始",
+                prefer_kklxdm=self._prewarm_prefer(self.plan.sorted_items()),
+            )
         except XKError as e:
             self._handle_fatal(e)
             return self.plan
@@ -573,11 +587,21 @@ class GrabbingRunner:
         """
         return self._client_suspect(self.client)
 
-    def _grab_context(self, *, reason: str = "", force: bool = False) -> bool:
+    def _grab_context(
+        self,
+        *,
+        reason: str = "",
+        force: bool = False,
+        prefer_kklxdm: str | None = None,
+    ) -> bool:
         """把选课上下文刷成「当下这一刻的」。返回 True 表示确实重抓了。
 
         `force=False` 时只在**上下文可疑**时才真抓（未开放 / 超龄），
         所以正常开放、刚抓过的情况下调用它是零请求的 —— 可以放心地每轮都调。
+
+        `prefer_kklxdm`：透传给 `init()`，让步骤 2 直接热备命中的 Tab。
+        只在预热相用；其它调用方传空 = 沿用旧行为。客户端不支持该能力
+        （如测试里的假客户端）时自动降级，不会 TypeError。
 
         只把 `SESSION_EXPIRED` 上抛：登录态没了是**不可自愈**的，必须让上层
         立刻停下来提示重新登录；其它错误（网络抖动、临时的加密串错误）在预热相
@@ -587,7 +611,10 @@ class GrabbingRunner:
             return False
 
         try:
-            self.client.init(force=True)
+            if prefer_kklxdm and getattr(self.client, "supports_prefer_tab", False):
+                self.client.init(force=True, prefer_kklxdm=prefer_kklxdm)
+            else:
+                self.client.init(force=True)
         except XKError as e:
             if e.kind is FailureKind.SESSION_EXPIRED:
                 raise
@@ -715,8 +742,12 @@ class GrabbingRunner:
             rounds += 1
 
             # ① 上下文刷成当下的。教务一恢复开放，这一轮就拿到真上下文。
+            #    ⭐ 只热备命中 Tab：把清单真正用到的 kklxdm 传下去，
+            #    省掉「先切第一个 Tab、再切到目标 Tab」的那次白跑（~0.5s）。
             try:
-                self._grab_context(reason="预热")
+                self._grab_context(
+                    reason="预热", prefer_kklxdm=self._prewarm_prefer(items)
+                )
             except XKError as e:
                 self._handle_fatal(e)
                 self._stop.set()
@@ -751,21 +782,10 @@ class GrabbingRunner:
                     )
                     return
 
-                for it in pending:
-                    if self._stop.is_set() or time.monotonic() >= deadline:
-                        break
-                    try:
-                        self._resolve_do_id(it)
-                    except XKError as e:
-                        if e.kind is FailureKind.SESSION_EXPIRED:
-                            self._handle_fatal(e)
-                            self._stop.set()
-                            return
-                        self._log(EventType.LOG, it,
-                                  f"预热未取到教学班（{e.kind.value}），稍后重试")
-                    else:
-                        if it.do_id:
-                            self._log(EventType.LOG, it, f"预热就绪：{it.label}")
+                # ⭐ 按 Tab 分组解析：切 Tab 串行（一组一次），组内并发查班。
+                self._resolve_pending(pending, deadline)
+                if self._stop.is_set():
+                    return
 
                 if all(it.do_id for it in items):
                     self._emit(
@@ -808,6 +828,97 @@ class GrabbingRunner:
                 f"预热结束，仍有 {len(left)} 项未取到教学班（{', '.join(left)}），"
                 f"开火时再试一次",
             )
+
+    # -- 预热期：只热备命中 Tab + 同 Tab 并发解析（2026-12-28）---------------
+
+    def _prewarm_prefer(self, items: list["PlanItem"]) -> str | None:
+        """预热期优先热备哪个 kklxdm：取「待解析项最多」的那个 Tab。
+
+        目的：让 `init()` 的步骤 2 直接落在清单命中的 Tab 上，免掉
+        「先切第一个 Tab、再切回目标 Tab」的 ~0.5s 浪费（2026-12-28 实测：
+        清单只有 09 特殊课程，却白备了 01 主修）。同票取清单顺序靠前者，稳定可复现。
+        """
+        counter: Counter[str] = Counter()
+        for it in items:
+            if self._token_suspect(it) and it.kklxdm:
+                counter[it.kklxdm] += 1
+        if not counter:
+            return None
+        return counter.most_common(1)[0][0]
+
+    def _resolve_pending(self, pending: list["PlanItem"], deadline: float) -> None:
+        """解析一批待解析项：按 Tab 分组，每组只切一次 Tab，组内并发查班。
+
+        为什么分组：`query_classes` 依赖当前 Tab 的 rwlx / xkly / xkkz_xh，
+        切 Tab 会改写 `client.store` —— 必须串行。组内「同一 Tab」的查询
+        不再触发切 Tab（`_ensure_tab` 命中当前 Tab 直接返回），是纯只读请求，
+        因此可以安全地并发，把 N 次串行 RTT 压成约 1 次。
+        """
+        groups: dict[tuple[str, str], list[PlanItem]] = {}
+        for it in pending:
+            tab = self._tab_for(it)
+            key = (tab.kklxdm, tab.xkkz_xh) if tab is not None else ("", "")
+            groups.setdefault(key, []).append(it)
+
+        for its in groups.values():
+            if self._stop.is_set() or time.monotonic() >= deadline:
+                return
+            tab = self._tab_for(its[0])
+            if tab is not None:
+                try:
+                    self.client._ensure_tab(tab)
+                except XKError as e:
+                    if e.kind is FailureKind.SESSION_EXPIRED:
+                        self._handle_fatal(e)
+                        self._stop.set()
+                        return
+                    for it in its:
+                        self._log(EventType.LOG, it,
+                                  f"预热未取到教学班（{e.kind.value}），稍后重试")
+                    continue
+
+            def _one(item: PlanItem, _tab=tab) -> None:
+                if self._stop.is_set():
+                    return
+                try:
+                    self._resolve_on_tab(item, _tab)
+                except XKError as e:
+                    if e.kind is FailureKind.SESSION_EXPIRED:
+                        self._handle_fatal(e)
+                        self._stop.set()
+                        return
+                    self._log(EventType.LOG, item,
+                              f"预热未取到教学班（{e.kind.value}），稍后重试")
+                else:
+                    if item.do_id:
+                        self._log(EventType.LOG, item, f"预热就绪：{item.label}")
+
+            if len(its) == 1:
+                _one(its[0])
+            else:
+                with ThreadPoolExecutor(
+                    max_workers=min(4, len(its)), thread_name_prefix="xk-resolve"
+                ) as ex:
+                    list(ex.map(_one, its))
+
+    def _resolve_on_tab(self, item: "PlanItem", tab) -> None:
+        """在**已经切好的** Tab 上解析 do_id（本函数不切 Tab，可并发调用）。"""
+        classes = self.client.query_classes(
+            item.kch_id, tab=tab, cxbj=item.cxbj, fxbj=item.fxbj
+        )
+        picked, note = _pick_class(classes, want_jxb_id=item.jxb_id)
+        if picked is None:
+            return
+        item.do_id = picked.do_id
+        item.jxb_id = picked.jxb_id
+        item.token_at = time.monotonic()
+        item.jsxx = item.jsxx or picked.jsxx
+        self._log(
+            EventType.LOG,
+            item,
+            f"已解析教学班（{note}）：{picked.sksj or ''} {picked.jsxx or ''} "
+            f"({picked.yxzrs}/{picked.jxbrl})",
+        )
 
     def _wait_until(self, deadline: float) -> None:
         """等到单调钟 deadline。最后 SPIN_WINDOW_S 忙等，避免 sleep 粒度过冲。"""
@@ -1351,6 +1462,10 @@ class GrabbingRunner:
             return self._win(item, tk, cost)
 
         kind = res.get("kind")
+        # `source` 是本轮 P0 新增的判据：`local_gate` = 请求根本没发（我们自己的闸门），
+        # `server_body` = 请求已发出、教务在响应里明确回了「未开放」。
+        # 两者都叫 NOT_OPEN，但处置与日志完全不同 —— 见下面的分支。
+        source = str(res.get("source") or "")
 
         # ⭐⭐ 「该教学班已选中」（flag="6"）—— 这是**成功**，不是失败。
         #
@@ -1374,11 +1489,12 @@ class GrabbingRunner:
             )
             return self._win(item, tk, cost, note="教务确认该教学班已在你名下")
 
-        # ⚠️ NOT_OPEN 单独一条路（P0 的最后一环）。
-        # 它不是「教务拒绝了这次提交」，而是**本地闸门**挡下的 —— submit 一个
-        # 请求都没发，只说明「我们手里的上下文还认为没开放」。
-        # 而教务很可能恰好就在这一刻开放，所以必须「重抓上下文再试」，
-        # 绝不能像其它不可重试错误那样直接判死：判死就等于把
+        # ⚠️ NOT_OPEN 单独一条路（P0 的最后一环）：由 `source` 分两种。
+        #   · local_gate：本地闸门挡下，submit 一个请求都没发，只说明「手里的
+        #     上下文还认为没开放」→ 必须重抓上下文再试；
+        #   · server_body：请求已发出、教务明确回未开放 → 浏览页上下文本身没错，
+        #     不必每轮重抓，保持节拍探测即可；并且这种业务态驳回不烧 max_attempts。
+        # 两者都不能像其它不可重试错误那样直接判死：判死就等于把
         # 「卡在开放瞬间」这种情况整项丢掉。
         #
         # ⭐ 这就是「未开放」唯一的正解：**重新读一遍上下文**，而不是硬打一发赌它受理。
@@ -1386,7 +1502,7 @@ class GrabbingRunner:
         # 耐心按**时间**算，**值按派发模式取**（`not_open_grace_for_mode`）：
         #   串行 30 秒（旧方案，与「次数闸在前」配套）/ 轮流 60 秒。
         # ⭐ 轮流模式下它是「未开放」**唯一**的收口判据 —— `max_attempts` 不参与
-        #    （未开放期间零请求，不吃额度，见 `_tick_submit` 顶部的按模式分支）。
+        #    （local_gate 零请求 / server_body 业务态驳回都不吃额度，见下面分支）。
         #    串行模式下次数闸仍在前，但因为 31 × 1 s = 31 s > 30 s，耐心照样先到期。
         #
         # ⚠️ **判死用的是「上一轮刚抓的那份」上下文，年龄 ≤ `NOT_OPEN_RETRY_WAIT_S`**：
@@ -1399,17 +1515,38 @@ class GrabbingRunner:
         #    所以口径必须是「按时间，且永远用最近一轮刚抓的那份」。
         if kind is FailureKind.NOT_OPEN:
             grace = not_open_grace_for_mode(self.plan.retry_mode)
+            is_server_closed = source == "server_body"
             if tk.waited_closed >= grace:
                 item.state = TaskState.FAILED
+                who = "教务服务端" if is_server_closed else "教务"
                 self._log(
                     EventType.GIVE_UP,
                     item,
                     f"等了 {tk.waited_closed:.0f} 秒（耐心上限 "
-                    f"{grace:.0f} 秒）教务仍未开放"
+                    f"{grace:.0f} 秒）{who}仍未开放"
                     f"（重抓上下文 {tk.ctx_refreshes} 次），判定本项失败：{item.last_msg}",
                     kind=kind,
                 )
                 return _FINISH
+
+            if is_server_closed:
+                # 服务端明确回「未开放」：这一发**已经发出**，只是被业务驳回。
+                #   ① 轮流模式下这种「业务态驳回」不该消耗 max_attempts
+                #      （否则 30 次 × 1 秒会在 60 秒耐心之前先撞上限，把原因说错）；
+                #   ② 浏览页上下文本来就是 open（iskxk=1），再 init 一遍也不会变，
+                #      不必每轮重抓两跳，直接按节拍再探即可。
+                if not serial_mode and item.attempts > 0:
+                    item.attempts -= 1
+                tk.waited_closed += NOT_OPEN_RETRY_WAIT_S
+                tk.ready_at = time.monotonic() + NOT_OPEN_RETRY_WAIT_S
+                self._log(
+                    EventType.LOG,
+                    item,
+                    f"教务服务端返回未开放（请求已发出、被业务驳回），保持等待"
+                    f"（还剩 {max(grace - tk.waited_closed, 0):.0f} 秒耐心）",
+                )
+                return _NEXT
+
             tk.ctx_refreshes += 1
             self._log(
                 EventType.LOG,
@@ -1736,22 +1873,7 @@ class GrabbingRunner:
         不同，且加密串不同，跨 Tab 查询会拿不到或拿错教学班。
         """
         tab = self._tab_for(item)
-        classes = self.client.query_classes(
-            item.kch_id, tab=tab, cxbj=item.cxbj, fxbj=item.fxbj
-        )
-        picked, note = _pick_class(classes, want_jxb_id=item.jxb_id)
-        if picked is None:
-            return
-        item.do_id = picked.do_id
-        item.jxb_id = picked.jxb_id
-        item.token_at = time.monotonic()
-        item.jsxx = item.jsxx or picked.jsxx
-        self._log(
-            EventType.LOG,
-            item,
-            f"已解析教学班（{note}）：{picked.sksj or ''} {picked.jsxx or ''} "
-            f"({picked.yxzrs}/{picked.jxbrl})",
-        )
+        self._resolve_on_tab(item, tab)
 
     def _refresh_do_id(self, item: PlanItem) -> bool:
         """重查教学班、给**同一个班**换上新令牌（铁律 #5），成功返回 True。
@@ -1901,4 +2023,3 @@ def _fmt_delta(seconds: float) -> str:
         return f"{seconds:.1f} 秒"
     m, s = divmod(int(seconds), 60)
     return f"{m} 分 {s} 秒"
-

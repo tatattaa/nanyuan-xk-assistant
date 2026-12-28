@@ -651,6 +651,16 @@ def main() -> int:
     )
     p.add_argument("--mock-port", type=int, default=0, help="模拟教务端口（默认自动分配）")
     p.add_argument(
+        "--mock2",
+        nargs="?",
+        const="state/mock2/dataset.json",
+        default=None,
+        metavar="数据集",
+        help="第二个模拟教务（数据驱动）：从 dataset.json 拉起一个假教务并自动连上。"
+        "不写路径时默认 state/mock2/dataset.json（可用 tools/dump_mock2.py 生成）。"
+        "与 --mock / --real 互斥。",
+    )
+    p.add_argument(
         "--real",
         action="store_true",
         help="强制使用真实教务（清掉可能残留的 XK_SCHOOL_URL 环境变量）。"
@@ -676,11 +686,14 @@ def main() -> int:
     p.add_argument("--verbose", "-v", action="store_true", help="打印调试日志")
     a = p.parse_args()
 
-    if a.real and a.mock:
-        print("✗ --real 与 --mock 互斥，二选一")
+    if a.real and (a.mock or a.mock2):
+        print("✗ --real 与 --mock/--mock2 互斥，二选一")
         return 2
-    if a.net_check and a.mock:
-        print("✗ --net-check 与 --mock 互斥")
+    if a.mock and a.mock2:
+        print("✗ --mock 与 --mock2 互斥，二选一")
+        return 2
+    if a.net_check and (a.mock or a.mock2):
+        print("✗ --net-check 与 --mock/--mock2 互斥")
         return 2
 
     # -- 校园网开机认证：一次性任务，**必须**跑在单实例锁之前 ----------------
@@ -707,7 +720,7 @@ def main() -> int:
         _leftover = os.environ.pop("XK_SCHOOL_URL", None)
         if _leftover:
             print(f"  ℹ️ 已清除残留的 XK_SCHOOL_URL={_leftover}（--real）")
-    elif not a.mock:
+    elif not (a.mock or a.mock2):
         # 没加 --mock 也没加 --real：检查环境里有没有人偷偷留了它。
         _stale = os.environ.get("XK_SCHOOL_URL", "").strip()
         if _stale:
@@ -729,7 +742,11 @@ def main() -> int:
     # -- 抢课清单落盘目录：必须在 import ui.* 之前定好 -----------------------
     # ui.state 在 import 时就把 STATE_DIR 定下来并尝试读回清单，所以这一步
     # 只能放在最前面。
-    _sd = pick_state_dir(a.port, bool(a.mock))
+    if a.mock2:
+        # mock2 用独立的落盘目录，绝不与真实实例（尤其 8720 主实例）的 state 混写
+        _sd = _app_root() / "state" / "mock2" / f"p{a.port}"
+    else:
+        _sd = pick_state_dir(a.port, bool(a.mock))
     if _sd is not None:
         os.environ["XK_STATE_DIR"] = str(_sd)
 
@@ -738,7 +755,7 @@ def main() -> int:
     # 改到别的端口上。这里只是「告诉 net 包能不能用」，抢课逻辑完全不受影响。
     from net import config as net_config  # noqa: E402
 
-    if a.mock:
+    if a.mock or a.mock2:
         _net_reason = "模拟模式不会去碰真实校园网"
     elif a.port != MAIN_PORT:
         _net_reason = f"隔离实例（端口 {a.port}）不启用校园网自动登录，请在 {MAIN_PORT} 主实例里设置"
@@ -790,6 +807,52 @@ def main() -> int:
         print(f"  模拟教务:  {mock_url}（项目所有请求都打到它，不碰真实教务）")
         print(f"  会话:      已自动建立（{len(sess.client.tabs)} 个课程 Tab，已选数据来自抓包快照）")
         print("  注意:      提交/退课会返回「写操作不支持回放」，不会真占位")
+        print("=" * 56)
+        print()
+
+    # -- 第二个模拟教务（数据驱动）：起假教务并自动建立会话 -----------------
+    elif a.mock2:
+        import importlib.util
+
+        from ui.state import RUNTIME
+        from core.config import Credential
+
+        _mock2_path = _app_root() / a.mock2
+        if not _mock2_path.exists():
+            print(f"✗ 找不到数据集：{_mock2_path}")
+            print("  先运行 `python tools/dump_mock2.py` 生成，或显式 --mock2 <路径>")
+            return 1
+        _spec = importlib.util.spec_from_file_location(
+            "mock2_server", _app_root() / "tools" / "mock2_server.py"
+        )
+        _mod = importlib.util.module_from_spec(_spec)
+        _spec.loader.exec_module(_mod)  # type: ignore[union-attr]
+
+        httpd2, ds2 = _mod.start(str(_mock2_path), port=a.mock_port)
+        _mock2_port = httpd2.server_address[1]
+        mock2_url = f"http://127.0.0.1:{_mock2_port}/jwglxt/"
+        os.environ["XK_SCHOOL_URL"] = mock2_url  # attach_session 会读它
+        cred = Credential(cookie_header="JSESSIONID=mock2; route=mock2", source="mock2")
+        sess = RUNTIME.attach_session(cred)
+        try:
+            sess.store = sess.client.init()
+            sess.inited = True
+            sess.is_open = sess.client.is_open
+        except Exception as e:
+            print(f"  ⚠️ 模拟教务(mock2) init 失败：{e}")
+            return 1
+        _cnt = ds2.counts()
+        print("=" * 56)
+        print("  【第二个模拟教务 · 数据驱动】")
+        print(f"  数据集:    {_mock2_path}")
+        print(f"  模拟教务:  {mock2_url}（项目所有请求都打到它，不碰任何真实教务）")
+        print(
+            f"  数据:      {_cnt['tabs']} 个 Tab / {_cnt['courses']} 门课 / "
+            f"{_cnt['classes']} 个教学班 / 已选 {_cnt['selected']} / "
+            f"个人课表 {_cnt['personal_slots']} 段"
+        )
+        print(f"  会话:      已自动建立（{len(sess.client.tabs)} 个课程 Tab）")
+        print("  注意:      选课/退课会真的写进内存（可用 /__mock2__/reset 复位）")
         print("=" * 56)
         print()
 

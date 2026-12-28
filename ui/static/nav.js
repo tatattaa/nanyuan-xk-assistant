@@ -544,6 +544,11 @@
     label: 'tabSelLabel', panel: 'tabSelPanel',
     head: '课程类别', placeholder: '— 请先建立会话 —'
   });
+  initGlassSelect({
+    sel: 'weekFilter', wrap: 'weekFilterWrap', trig: 'weekFilterTrigger',
+    label: 'weekFilterLabel', panel: 'weekFilterPanel',
+    head: '周次', placeholder: '全部'
+  });
 })();
 
 /* ---------- 顶栏随滚动上收 / 下滑出 ----------

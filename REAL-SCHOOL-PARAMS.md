@@ -57,7 +57,7 @@ URL 拼接规则（`core/config.py::SchoolProfile.url()`）：
 |---|---|---|
 | 提交选课字段 | **19** | `SUBMIT_FIELDS` |
 | 课程查询字段 | **45** | `QUERY_FIELDS` |
-| 教学班查询字段 | **46** | `CLASS_FIELDS` |
+| 教学班查询字段 | **46 + `xkkz_xh`** | `CLASS_FIELDS`（实际请求另补 Tab 级 `xkkz_xh` = 47） |
 | Display 第二步字段 | **29** | `DISPLAY_FIELDS` |
 
 ⚠️ **这些字段全部动态抓取，一个都不能写死**（铁律 #1）。
@@ -90,6 +90,9 @@ URL 拼接规则（`core/config.py::SchoolProfile.url()`）：
 - **`do_jxb_id` 是一次性令牌**：每次查询重新下发 → 退课/提交都必须
   「同一次查询内部完成」；`jxb_id`（稳定）用来认班，`do_id`（易变）只用于当次提交。
 - **`xkkz_xh` 加密串**从 Tab 锚点正则取（`#xkkz_xh` 隐藏域是空的）。
+- **教学班查询也必须带 `xkkz_xh`**（2026-12-28 更正）：`CLASS_FIELDS` 之外再补
+  Tab 级 `xkkz_xh`，缺了服务端只回裸 `"0"`；但**不要**把 `xkly` 改成 0（实测
+  该 Tab 正确值为 `xkly=1`，强改 0 也会回 `"0"`）。
 - **切 Tab 必须重载 Display**（`rwlx/xkly/bklx_id` 随 Tab 变）。
 - **`kklxdm` 会重复**，唯一定位用**下标**。
 - **学分只能读隐藏域**：`zxfs`=已选、`xkzgxf`=最高；页面 `<font id="yxxfs">` 在原始 HTTP 响应里**恒为 0**。

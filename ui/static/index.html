@@ -6,9 +6,9 @@
 <title>南苑抢课助手</title>
 <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
 <link rel="alternate icon" type="image/png" href="/static/icon-32.png">
-<link rel="stylesheet" href="/static/style.css?v=clean2">
+<link rel="stylesheet" href="/static/style.css?v=clean6">
 <link rel="stylesheet" href="/static/shell.css?v=clean5">
-<link rel="stylesheet" href="/static/glass.css?v=clean3">
+<link rel="stylesheet" href="/static/glass.css?v=clean17">
 </head>
 <body>
 
@@ -55,7 +55,13 @@
       </label>
       <label class="login-field">
         <span>密码</span>
-        <input type="password" id="passInput" placeholder="请输入密码" autocomplete="current-password">
+        <div class="pass-wrap">
+          <input type="password" id="passInput" placeholder="请输入密码" autocomplete="current-password">
+          <button type="button" class="pass-eye" id="btnTogglePass" aria-label="显示密码" title="显示密码">
+            <svg class="eye-open" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 12s3.6-6.5 9.5-6.5S21.5 12 21.5 12s-3.6 6.5-9.5 6.5S2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.6"/></svg>
+            <svg class="eye-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3l18 18"/><path d="M10.6 5.7A9.7 9.7 0 0 1 12 5.5c5.9 0 9.5 6.5 9.5 6.5a17 17 0 0 1-3 3.6"/><path d="M6.3 6.9A17 17 0 0 0 2.5 12S6.1 18.5 12 18.5c1.3 0 2.5-.3 3.6-.8"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/></svg>
+          </button>
+        </div>
       </label>
       <button id="btnPassword" class="primary login-btn">登 录</button>
     </div>
@@ -97,7 +103,6 @@
       <div class="sidebar-foot">
         <div class="sf-user" id="sfUser">
           <div class="sf-avatar" id="sfAvatar" aria-hidden="true">—</div>
-          <span class="sf-brand">南苑抢课助手</span>
           <button class="sf-logout" id="btnDrop" title="退出登录" style="display:none">退出</button>
         </div>
       </div>
@@ -526,10 +531,17 @@
           </div>
         </header>
         <div class="tt-toolbar">
-          <label class="tt-tb-lb" for="weekFilter">周次</label>
-          <select id="weekFilter" class="tt-week-select" title="只看某一周的课；「全部」则把所有周次的课都画上">
-            <option value="0">全部</option>
-          </select>
+          <span class="tt-tb-lb">周次</span>
+          <div class="tabsel-wrap tt-week-wrap" id="weekFilterWrap">
+            <button type="button" class="glass-select-trigger" id="weekFilterTrigger" aria-haspopup="listbox" aria-expanded="false">
+              <span id="weekFilterLabel">全部</span><span class="gs-caret">▾</span>
+            </button>
+            <select id="weekFilter" class="tt-week-select" title="只看某一周的课；「全部」则把所有周次的课都画上">
+              <option value="0">全部</option>
+            </select>
+            <div class="glass-select-panel" id="weekFilterPanel" style="display:none"></div>
+          </div>
+          <button type="button" id="btnTtRefresh" class="tiny" title="先判断选课是否开放，再从已选课程或个人课表查询读取课表">刷新</button>
         </div>
         <div class="body tight">
           <div id="timetable" class="tt-wrap"><div class="empty">建立会话后自动读取已选课程</div></div>
@@ -542,8 +554,8 @@
 
 <!-- 校园网面板（#netDialog）已内嵌在「校园网」页中；预登录入口会把同一面板临时移到 body 以模态弹出。 -->
 
-<script src="/static/app.js?v=clean2"></script>
-<script src="/static/nav.js?v=clean3"></script>
+<script src="/static/app.js?v=clean7"></script>
+<script src="/static/nav.js?v=clean4"></script>
 <script src="/static/glass.js?v=clean1"></script>
 </body>
 </html>

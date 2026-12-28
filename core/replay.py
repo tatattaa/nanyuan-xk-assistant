@@ -157,6 +157,24 @@ class ReplaySession:
         self.misses += 1
         path_key = (key[0], key[1])
         candidates = self._by_path.get(path_key, [])
+        # 2026-12-28 教学班接口新增必需字段 xkkz_xh（256 位加密串）。
+        # 旧抓包（如 2026-09-29-open）录制的教学班请求没有这个键，回放时必须
+        # 把它当作「可忽略字段」比对，否则整条链路都会假性「未命中」。
+        want = dict(parse_qsl(key[2], keep_blank_values=True))
+        want.pop("xkkz_xh", None)
+        for ck in candidates:
+            cq = self._queues.get(ck)
+            if not cq:
+                continue
+            got = dict(parse_qsl(ck[2], keep_blank_values=True))
+            got.pop("xkkz_xh", None)
+            if got == want:
+                resp = cq[0]
+                if len(cq) > 1:
+                    cq.popleft()
+                self._last[ck] = resp
+                self.hits += 1
+                return resp
         if not self.strict and candidates:
             # 宽松模式：同 method+path 最近一包
             for cand in reversed(candidates):
@@ -174,7 +192,6 @@ class ReplaySession:
         hint = ""
         if candidates:
             ck = candidates[-1]
-            want = dict(parse_qsl(key[2], keep_blank_values=True))
             got = dict(parse_qsl(ck[2], keep_blank_values=True))
             diff = sorted({*want, *got} - {k for k in want if want.get(k) == got.get(k)})
             hint = f"；同路径候选 {len(candidates)} 个，差异字段：{diff[:12]}"

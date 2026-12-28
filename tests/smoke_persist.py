@@ -115,6 +115,15 @@ expect("开放期：学期键 = 2026-2027|1", client.semester_key == "2026-2027|
 n_after_open = len(http.calls)
 names_open = [t.name for t in client.tabs]
 
+# ---- source 语义（2026-12-28 P0）：开放期非 JSON 提交 → server_body ----------
+# 假 HTTP 的 post 返回非 JSON 的 display 文本；此时请求确实发出去了，
+# 所以不能记成 local_gate。
+http.calls.clear()
+res_server = client.submit("K1", "TOKEN")
+expect("开放期非 JSON 提交 → source=server_body",
+       res_server.get("source") == "server_body", f"实际 {res_server.get('source')!r}")
+expect("开放期这次提交确实发出了 1 个 POST", len(http.calls) == 1, f"{http.calls}")
+
 # --- 切到「未开放期」，force init（模拟脚本在开放前反复重抓）-----------------
 http.index_html = CLOSED_INDEX
 client.init(force=True)
@@ -154,6 +163,8 @@ http.calls.clear()
 res = client.submit("K1", "TOKEN")
 expect("未开放期提交 → success=False / NOT_OPEN",
        res.get("success") is False and res.get("kind") is FailureKind.NOT_OPEN)
+expect("未开放期提交 → source=local_gate（请求根本没发）",
+       res.get("source") == "local_gate", f"实际 {res.get('source')!r}")
 expect("未开放期提交发出的请求数 = 0", len(http.calls) == 0, f"实际 {http.calls}")
 
 # --- 再刷一次（模拟预热相每轮重抓）仍然保留 ---------------------------------
@@ -186,7 +197,8 @@ expect("⭐ 学期一变：缓存的上学期类别被丢弃", len(old_client.ta
 # --- 缓存只用于展示：源码层钉死「switch_tab 只认本次解析到的 Tab」-----------
 _src = (Path(__file__).resolve().parents[1] / "core" / "client.py").read_text(encoding="utf-8")
 expect("init 的开放判定只认本次解析到的 Tab（不用 self.tabs）",
-       "if not new_tabs:" in _src and "self.switch_tab(new_tabs[0])" in _src)
+       "if not new_tabs:" in _src and "self.switch_tab(tab0)" in _src
+       and "tab0 = new_tabs[0]" in _src)
 expect("query_courses / query_classes 都有无条件的 is_open 闸门",
        _src.count("if not self.is_open:\n            raise XKError") >= 2)
 

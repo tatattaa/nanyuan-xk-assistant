@@ -316,6 +316,40 @@ img.login-logo {
   border-color: var(--accent);
   box-shadow: 0 0 0 3px rgba(47, 111, 235, .12);
 }
+/* 密码框：常驻「显示/隐藏密码」按钮（不依赖浏览器原生小眼睛，登录失败后也不会消失） */
+.pass-wrap { position: relative; display: block; }
+.pass-wrap input { padding-right: 44px !important; }
+/* 关掉 Edge/Chromium 自带的原生密码小眼睛，避免和自定义按钮重叠 */
+#passInput::-ms-reveal,
+#passInput::-ms-clear { display: none !important; }
+.pass-eye {
+  position: absolute;
+  right: 5px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 32px;
+  height: 32px;
+  padding: 0 !important;
+  display: flex !important;
+  align-items: center;
+  justify-content: center;
+  border: 0 !important;
+  border-radius: 8px !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  color: #8a96a8;
+  cursor: pointer;
+}
+.pass-eye:hover { color: #2f6feb; background: rgba(47, 107, 255, .08) !important; }
+/* 关键：全局 button:hover 会把 transform 改成 translateY(-1px)，覆盖掉这里的垂直居中导致“鼠标移上去跳动” */
+.pass-eye,
+.pass-eye:hover,
+.pass-eye:active,
+.pass-eye:focus-visible { transform: translateY(-50%) !important; }
+.pass-eye svg { width: 18px; height: 18px; }
+.pass-eye .eye-off { display: none; }
+.pass-eye.on .eye-open { display: none; }
+.pass-eye.on .eye-off { display: block; }
 .login-btn {
   width: 100%;
   padding: 11px;
@@ -1078,8 +1112,77 @@ button.added:disabled {
 }
 button.added:not(:disabled) { cursor: pointer; }
 button.added:not(:disabled):hover { background: #d3efdd; border-color: #9fd4b5; }
-.cls-row { border-top: 1px dashed var(--border); padding-top: 7px; margin-top: 7px; }
+.cls-row { border-top: 1px dashed var(--border); padding-top: 7px; margin-top: 7px; container-type: inline-size; }
 .cls-row:first-child { border-top: none; margin-top: 0; padding-top: 0; }
+/* 教学班行：左「人数进度条」，中间「时间 / 教师 · 教室」，按钮固定在右侧 */
+.cls-main { flex-wrap: nowrap; align-items: center; }
+.cls-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; font-size: 12px; line-height: 1.45; }
+.cls-time { color: var(--text); }
+.cls-meta { color: var(--text-2); font-size: 11.5px; }
+.cls-btns { display: flex; gap: 6px; flex: 0 0 auto; align-items: center; flex-wrap: nowrap; }
+/* 人数进度（2026-12-28 用户要求）：沿用原「可/满」胶囊的尺寸与形状，
+   胶囊内部按比例铺一层底色当进度 —— 数据是教务教学班接口的 yxzrs / jxbrl。
+   接近满 90% 转琥珀，满了（已选 ≥ 容量）整颗转红。
+   2026-12-28 用户要「玻璃 UI」：半透明白底 + backdrop-filter 毛玻璃 + 顶部高光。 */
+.cap {
+  position: relative;
+  display: inline-flex;
+  align-items: baseline;
+  justify-content: center;
+  gap: 0;
+  flex: 0 0 auto;
+  min-width: 40px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, .72);
+  background: rgba(255, 255, 255, .42);
+  -webkit-backdrop-filter: blur(8px) saturate(150%);
+  backdrop-filter: blur(8px) saturate(150%);
+  box-shadow: inset 0 1px 1px rgba(255, 255, 255, .9),
+              inset 0 -1px 1px rgba(23, 35, 60, .05),
+              0 1px 3px rgba(23, 35, 60, .12);
+  font-size: 12px;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-2);
+  overflow: hidden;
+  white-space: nowrap;
+  isolation: isolate;
+}
+/* 顶部高光：玻璃的「亮边」 */
+.cap::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: linear-gradient(180deg, rgba(255, 255, 255, .55) 0%, rgba(255, 255, 255, 0) 58%);
+  pointer-events: none;
+  z-index: 0;
+}
+.cap-fill {
+  position: absolute;
+  top: 0; bottom: 0; left: 0;
+  width: 0;
+  /* 半透明绿，让玻璃底色透出来 —— 清楚但仍有通透感 */
+  background: linear-gradient(180deg, rgba(150, 216, 178, .92), rgba(126, 200, 156, .78));   /* 2026-12-28：用户最终选「淡绿色」 */
+  transition: width .18s ease;
+  pointer-events: none;
+  z-index: 0;
+}
+.cap > b, .cap > .slash { position: relative; z-index: 1; }
+.cap > b { font-weight: 600; color: var(--text); text-shadow: 0 1px 0 rgba(255, 255, 255, .55); }
+.cap > .slash { color: var(--text-3); font-size: 11px; text-shadow: 0 1px 0 rgba(255, 255, 255, .5); }
+.cap.near .cap-fill { background: linear-gradient(180deg, rgba(242, 190, 88, .92), rgba(232, 172, 62, .72)); }
+.cap.full { border-color: rgba(245, 198, 194, .85); }
+.cap.full .cap-fill { background: linear-gradient(180deg, rgba(238, 128, 118, .92), rgba(224, 96, 86, .72)); }
+.cap.full > b, .cap.full > .slash { color: #b3271c; }
+.cap.unknown { color: var(--text-3); }
+.cap.unknown .cap-fill { display: none; }
+/* 按「教学班行自身的宽度」判断，而不是按视口：左栏很窄时按钮自动换到下一行 */
+@container (max-width: 320px) {
+  .cls-main { flex-wrap: wrap; }
+  .cls-btns { width: 100%; justify-content: flex-end; }
+}
 .cls-warn {
   font-size: 11px;
   color: #8f2318;
