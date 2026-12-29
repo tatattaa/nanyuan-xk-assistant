@@ -559,7 +559,7 @@ expect("⭐ 未开放耐心也按模式取（串行 37.5 秒 = 31×1.2+余量 / 
        f"rr={_grace('round_robin')} serial={_grace('serial')}")
 expect("⭐ 认不出的模式按 round_robin → 120 秒", _grace("") == 120.0 and _grace(None) == 120.0)
 
-# ---- 未开放重抓节拍的抖动（2026-12-29 用户定：轮流 0.2~0.4 / 串行 0.8~1.2）----
+# ---- 未开放重抓节拍的抖动（2026-12-29 用户定：轮流 0.2~0.35 / 串行 0.8~1.2）----
 _R.JITTER_ENABLED = False
 expect("XK_JITTER 关闭时两档节拍回到基值",
        _R.not_open_wait_for_mode("round_robin") == 0.3
@@ -567,11 +567,11 @@ expect("XK_JITTER 关闭时两档节拍回到基值",
 _R.JITTER_ENABLED = True
 _rr_v = [_R.not_open_wait_for_mode("round_robin") for _ in range(3000)]
 _ss_v = [_R.not_open_wait_for_mode("serial") for _ in range(3000)]
-expect("轮流抖动值域 = [0.2, 0.4]", min(_rr_v) >= 0.2 - 1e-9 and max(_rr_v) <= 0.4 + 1e-9,
+expect("轮流抖动值域 = [0.2, 0.35]", min(_rr_v) >= 0.2 - 1e-9 and max(_rr_v) <= 0.35 + 1e-9,
        (min(_rr_v), max(_rr_v)))
 expect("串行抖动值域 = [0.8, 1.2]", min(_ss_v) >= 0.8 - 1e-9 and max(_ss_v) <= 1.2 + 1e-9,
        (min(_ss_v), max(_ss_v)))
-expect("两组均值≈0.3 / 1.0", abs(sum(_rr_v) / len(_rr_v) - 0.3) < 0.01
+expect("两组均值≈0.275 / 1.0", abs(sum(_rr_v) / len(_rr_v) - 0.275) < 0.01
        and abs(sum(_ss_v) / len(_ss_v) - 1.0) < 0.02,
        (round(sum(_rr_v) / len(_rr_v), 4), round(sum(_ss_v) / len(_ss_v), 4)))
 _R.JITTER_ENABLED = False

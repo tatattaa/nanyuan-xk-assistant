@@ -511,7 +511,7 @@ class Mock2Handler(BaseHTTPRequestHandler):
                 "<input id='atm' placeholder='20:35:00' style='padding:6px;width:110px'> "
                 "<button onclick=\"f('open_at',document.getElementById('atm').value)\" "
                 "style='padding:6px 12px'>按时刻</button></p>"
-                "<p style='color:#666;font-size:13px'>开放后，抢课助手会在下一轮探测（轮流 0.2～0.4 秒 / 串行 0.8～1.2 秒）内发现并继续；"
+                "<p style='color:#666;font-size:13px'>开放后，抢课助手会在下一轮探测（轮流 0.2～0.35 秒 / 串行 0.8～1.2 秒）内发现并继续；"
                 "本页倒计时每秒自动刷新。</p>"
                 "<script>async function f(a,v){const b=new URLSearchParams();if(v!==undefined)b.set('at',v);"
                 "await fetch('/__mock2__/'+a,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:b});location.reload()}</script>"

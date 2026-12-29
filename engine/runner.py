@@ -273,10 +273,12 @@ def not_open_wait_for_mode(mode: object) -> float:
 
     轮流模式不吃额度 → 可以压到 0.3 秒，发现开放更快；
     串行模式吃额度 → 基值保持 1 秒；两档都在基值上做有界抖动（2026-12-29 用户定）：
-    轮流 0.2～0.4 秒（±1/3），串行 0.8～1.2 秒（±0.2）。
+    轮流 0.2～0.35 秒，串行 0.8～1.2 秒（±0.2）。
     """
     if normalize_retry_mode(mode) == RETRY_ROUND_ROBIN:
-        return _jitter_s(NOT_OPEN_RETRY_WAIT_S, 1.0 / 3.0)
+        if not JITTER_ENABLED:
+            return NOT_OPEN_RETRY_WAIT_S
+        return _jitter_range(0.2, 0.35)
     return _jitter_s(SERIAL_NOT_OPEN_WAIT_S, 0.2)
 
 
@@ -352,6 +354,13 @@ def _jitter_s(base: float, spread: float, *, floor_s: float = 0.02) -> float:
     if not JITTER_ENABLED or base <= 0:
         return base
     return max(floor_s, base * (1.0 + _RNG.uniform(-spread, spread)))
+
+
+def _jitter_range(lo: float, hi: float, *, floor_s: float = 0.02) -> float:
+    """把 `[lo, hi]` 区间均匀抖动（用于非对称区间）；关闭时返回中点。"""
+    if not JITTER_ENABLED:
+        return (lo + hi) / 2.0
+    return max(floor_s, _RNG.uniform(lo, hi))
 
 
 # ---------------------------------------------------------------------------
