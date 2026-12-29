@@ -54,9 +54,10 @@ def expect(label, cond, detail=""):
 #    （2026-10-13 用户拍板：串行 30 秒（旧方案）/ 轮流 60 秒，**按模式分开取**）。
 _PROD_NOT_OPEN_GRACE_S = R.NOT_OPEN_GRACE_S                   # 轮流那档
 _PROD_SERIAL_NOT_OPEN_GRACE_S = R.SERIAL_NOT_OPEN_GRACE_S      # 串行那档
+R.JITTER_ENABLED = False        # 用例要可复现，关掉未开放节拍抖动
 R.NOT_OPEN_RETRY_WAIT_S = 0.2
-R.NOT_OPEN_GRACE_S = 1.0        # 生产 60 秒（轮流）
-R.SERIAL_NOT_OPEN_GRACE_S = 1.0  # 生产 30 秒（串行）
+R.NOT_OPEN_GRACE_S = 1.0        # 生产 120 秒（轮流）
+R.SERIAL_NOT_OPEN_GRACE_S = 1.0  # 生产 37.5 秒（串行）
 
 
 # ---------------------------------------------------------------------------
@@ -496,8 +497,8 @@ try:
     expect("⭐ 串行：照常报「第 N 次尝试」（它确实算一次尝试）",
            any("第 3/3 次尝试" in m for m in msgs_s),
            f"{[m for m in msgs_s if '次尝试' in m]}")
-    expect("⭐ 两档生产的耐心值都对：串行 30 秒 / 轮流 120 秒",
-           _PROD_SERIAL_NOT_OPEN_GRACE_S == 30.0 and _PROD_NOT_OPEN_GRACE_S == 120.0,
+    expect("⭐ 两档生产的耐心值都对：串行 37.5 秒 / 轮流 120 秒",
+           _PROD_SERIAL_NOT_OPEN_GRACE_S == 37.5 and _PROD_NOT_OPEN_GRACE_S == 120.0,
            f"serial={_PROD_SERIAL_NOT_OPEN_GRACE_S} rr={_PROD_NOT_OPEN_GRACE_S}")
     expect("  串行下也没往服务器发过写请求（仍然是零请求，只是额度被计入）",
            len(srv_s.submits()) == 0, f"{srv_s.submits()}")

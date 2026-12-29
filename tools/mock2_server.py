@@ -20,9 +20,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import threading
 import time
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
@@ -49,6 +51,40 @@ def _esc(v) -> str:
     )
 
 
+def parse_open_at(text: str, *, now: float | None = None) -> float:
+    """把「预约开放时刻」解析成 unix 秒。
+
+    支持四种写法（方便控制台/命令行随手用）：
+      · "+30" / "30"         → 相对现在 30 秒后（纯数字 < 1e9 视为秒数）
+      · "20:35:00" / "20:35" → 今天该时刻；已过则顺延到明天
+      · "2026-12-29T20:35:00"（ISO，含秒/不含秒都行）
+      · "1798547700"         → 直接给 unix 秒（≥ 1e9 视为绝对时间戳）
+    """
+    raw = (text or "").strip()
+    if not raw:
+        raise ValueError("空的开放时刻")
+    base = time.time() if now is None else now
+    if raw.startswith("+"):
+        return base + float(raw[1:])
+    if re.fullmatch(r"\d+(\.\d+)?", raw):
+        val = float(raw)
+        return val if val >= 1e9 else base + val
+    if re.fullmatch(r"\d{1,2}:\d{2}(:\d{2})?", raw):
+        parts = [int(x) for x in raw.split(":")]
+        while len(parts) < 3:
+            parts.append(0)
+        target = datetime.fromtimestamp(base).replace(
+            hour=parts[0], minute=parts[1], second=parts[2], microsecond=0
+        )
+        if target.timestamp() <= base:
+            target += timedelta(days=1)
+        return target.timestamp()
+    try:
+        return datetime.fromisoformat(raw).timestamp()
+    except ValueError as exc:
+        raise ValueError(f"看不懂的开放时刻：{text!r}") from exc
+
+
 class Dataset:
     def __init__(self, path: str | Path):
         self.path = Path(path)
@@ -66,6 +102,16 @@ class Dataset:
         self.closed = os.environ.get("XK_MOCK2_CLOSED", "").strip().lower() in (
             "1", "true", "yes", "on",
         )
+        #: 预约开放时刻（unix 秒）。到点后下一次请求到来时自动把 closed 翻成 False。
+        #: 可用控制面 /__mock2__/open_at 或环境变量 XK_MOCK2_OPEN_AT 设定。
+        self.open_at: float | None = None
+        _env_at = os.environ.get("XK_MOCK2_OPEN_AT", "").strip()
+        if _env_at:
+            try:
+                self.open_at = parse_open_at(_env_at)
+                self.closed = True
+            except ValueError:
+                self.open_at = None
 
         # 给每个 Tab 合成稳定的 xkkz_id / xkkz_xh（Index 锚点要 5 个参数）
         for t in self.tabs:
@@ -80,6 +126,12 @@ class Dataset:
         self.submit_log: list[dict] = []
 
     # ---- 查询辅助 ----
+    def sync_open_state(self) -> None:
+        """到点自动开放。每个请求入口调用一次，惰性推进，无需后台线程。"""
+        if self.open_at is not None and time.time() >= self.open_at:
+            self.open_at = None
+            self.closed = False
+
     def tab_by_kklxdm(self, kklxdm: str) -> dict | None:
         for t in self.tabs:
             if str(t.get("kklxdm")) == str(kklxdm):
@@ -317,6 +369,7 @@ class Mock2Handler(BaseHTTPRequestHandler):
         flat = {k: v[-1] for k, v in form.items()} if form else {}
 
         ds = self.dataset
+        ds.sync_open_state()
         with ds._lock:
             key = path
             ds.requests[key] = ds.requests.get(key, 0) + 1
@@ -324,7 +377,7 @@ class Mock2Handler(BaseHTTPRequestHandler):
 
         # 控制面
         if low.startswith("/__mock2__/"):
-            return self._control(low[len("/__mock2__/"):], method)
+            return self._control(low[len("/__mock2__/"):], method, flat)
         if low.endswith("/favicon.ico"):
             return self._send(204, b"", "image/x-icon")
 
@@ -423,28 +476,85 @@ class Mock2Handler(BaseHTTPRequestHandler):
             ds.selected.append(row)
         return self._json({"flag": "1", "msg": "选课成功（模拟）"})
 
-    def _control(self, sub: str, method: str):
+    def _control(self, sub: str, method: str, flat: dict | None = None):
         ds = self.dataset
+        ds.sync_open_state()
+        flat = flat or {}
         if sub.startswith("panel"):
             cur = "未开放（iskxk=0）" if ds.closed else "已开放（iskxk=1）"
+            now = time.time()
+            if ds.open_at is not None:
+                left = max(0.0, ds.open_at - now)
+                at_txt = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ds.open_at))
+                sched = (
+                    f"<p>已预约开放：<b>{at_txt}</b>（还剩 <b>{left:.1f}</b> 秒，"
+                    "到点后下一次请求即生效）</p>"
+                )
+                auto = "<script>setTimeout(()=>location.reload(),1000)</script>"
+            else:
+                sched = "<p>预约开放：<span style='color:#666'>未设置</span></p>"
+                auto = ""
             page = (
                 "<!doctype html><meta charset='utf-8'><title>模拟教务 · 选课开关</title>"
-                "<body style='font:16px/1.7 system-ui;padding:24px;max-width:520px'>"
-                "<h3>模拟教务 · 选课开关</h3>"
-                f"<p>当前状态：<b style='color:{'#b45309' if ds.closed else '#15803d'}'>{cur}</b></p>"
-                "<p><button onclick=\"f('open')\" style='padding:8px 18px;margin-right:8px'>切到「已开放」</button>"
-                "<button onclick=\"f('close')\" style='padding:8px 18px'>切到「未开放」</button></p>"
-                "<p style='color:#666;font-size:13px'>切换后，抢课助手会在下一轮探测（轮流 0.3 秒 / 串行 1 秒）内发现并继续。</p>"
-                "<script>async function f(a){await fetch('/__mock2__/'+a,{method:'POST'});location.reload()}</script>"
+                "<body style='font:16px/1.7 system-ui;padding:24px;max-width:620px'>"
+                "<h3>模拟教务 · 选课开关（抢课开始控制）</h3>"
+                f"<p>当前状态：<b style='color:{'#b45309' if ds.closed else '#15803d'}'>{cur}</b>"
+                f"　·　服务器时间：<code>{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(now))}</code></p>"
+                f"{sched}"
+                "<p style='margin:14px 0'>"
+                "<button onclick=\"f('open')\" style='padding:8px 16px;margin-right:8px'>立即开放</button>"
+                "<button onclick=\"f('close')\" style='padding:8px 16px'>切回未开放</button></p>"
+                "<p style='margin:14px 0'>预约开放："
+                "<button onclick=\"f('open_at','+10')\" style='padding:6px 12px'>10 秒后</button> "
+                "<button onclick=\"f('open_at','+30')\" style='padding:6px 12px'>30 秒后</button> "
+                "<button onclick=\"f('open_at','+60')\" style='padding:6px 12px'>60 秒后</button> "
+                "<input id='atm' placeholder='20:35:00' style='padding:6px;width:110px'> "
+                "<button onclick=\"f('open_at',document.getElementById('atm').value)\" "
+                "style='padding:6px 12px'>按时刻</button></p>"
+                "<p style='color:#666;font-size:13px'>开放后，抢课助手会在下一轮探测（轮流 0.2～0.4 秒 / 串行 0.8～1.2 秒）内发现并继续；"
+                "本页倒计时每秒自动刷新。</p>"
+                "<script>async function f(a,v){const b=new URLSearchParams();if(v!==undefined)b.set('at',v);"
+                "await fetch('/__mock2__/'+a,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:b});location.reload()}</script>"
+                f"{auto}"
             )
             return self._html(page)
         if sub.startswith("state"):
-            return self._json({"ok": True, "closed": bool(ds.closed)})
+            return self._json({
+                "ok": True,
+                "closed": bool(ds.closed),
+                "open_at": ds.open_at,
+                "open_at_text": (
+                    time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ds.open_at))
+                    if ds.open_at else None
+                ),
+                "server_now": time.time(),
+                "server_now_text": time.strftime("%Y-%m-%d %H:%M:%S"),
+            })
+        if sub.startswith("open_at"):
+            raw = str(flat.get("at") or "")
+            if not raw:
+                return self._send(400, {"ok": False, "msg": "缺少 at 参数（如 +30 / 20:35:00 / ISO）"})
+            try:
+                ds.open_at = parse_open_at(raw)
+            except ValueError as exc:
+                return self._send(400, {"ok": False, "msg": str(exc)})
+            ds.closed = True
+            return self._json({
+                "ok": True,
+                "closed": True,
+                "open_at": ds.open_at,
+                "open_at_text": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ds.open_at)),
+            })
+        if sub.startswith("cancel_open_at"):
+            ds.open_at = None
+            return self._json({"ok": True, "open_at": None})
         if sub.startswith("close"):
             ds.closed = True
+            ds.open_at = None
             return self._json({"ok": True, "closed": True})
         if sub.startswith("open"):
             ds.closed = False
+            ds.open_at = None
             return self._json({"ok": True, "closed": False})
         if sub.startswith("health"):
             return self._json(
@@ -515,10 +625,18 @@ def main(argv: list[str] | None = None) -> int:
         "--closed", action="store_true",
         help="以「选课未开放」状态启动（iskxk=0，页面提示当前不属于选课阶段）",
     )
+    ap.add_argument(
+        "--open-at", default="",
+        metavar="AT",
+        help="预约开放时刻：+30 / 20:35:00 / 2026-12-29T20:35:00 / unix 秒。启动即未开放，到点自动开放",
+    )
     args = ap.parse_args(argv)
 
     if args.closed:
         os.environ["XK_MOCK2_CLOSED"] = "1"
+    if args.open_at:
+        os.environ["XK_MOCK2_CLOSED"] = "1"
+        os.environ["XK_MOCK2_OPEN_AT"] = args.open_at
     httpd, ds = serve(args.dataset, args.host, args.port)
     n_courses = sum(len(v) for v in ds.courses.values())
     n_classes = sum(len(ds.class_items(k)) for k in ds.classes)
@@ -528,6 +646,14 @@ def main(argv: list[str] | None = None) -> int:
         f"selected={len(ds.selected)} personal={len(ds.personal.get('kbList') or [])}"
     )
     print(f"[mock2] listening on http://{args.host}:{args.port}/  (Ctrl+C 停止)")
+    print(f"[mock2] 控制面板（抢课开始开关）：http://{args.host}:{args.port}/__mock2__/panel")
+    if ds.closed:
+        print("[mock2] 当前=未开放；可用面板切「立即开放」或预约「N 秒后」")
+    if ds.open_at:
+        print(
+            "[mock2] 已预约开放："
+            + time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ds.open_at))
+        )
     sys.stdout.flush()
     try:
         httpd.serve_forever()

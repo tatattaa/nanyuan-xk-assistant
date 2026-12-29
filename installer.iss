@@ -24,7 +24,7 @@
 
 #define AppName "南苑抢课助手"
 #define AppNameEn "nanyuan-xk-assistant"
-#define AppVersion "1.3.2"
+#define AppVersion "1.3.3"
 #define AppExe "南苑抢课助手.exe"
 #define AppSrc "dist\onedir-安装包版\南苑抢课助手"
 #define RepoURL "https://github.com/tatattaa/nanyuan-xk-assistant"

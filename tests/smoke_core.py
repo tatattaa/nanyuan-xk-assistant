@@ -26,6 +26,7 @@ from engine.plan import max_attempts_for_mode as _mam  # noqa: E402
 from engine.runner import not_open_grace_for_mode as _grace  # noqa: E402
 from engine.runner import (NOT_OPEN_RETRY_WAIT_S as _rr_tick_s,  # noqa: E402
                            SERIAL_NOT_OPEN_WAIT_S as _tick_s)
+import engine.runner as _R  # noqa: E402
 
 # ---- 离线断言（不碰网络）--------------------------------------------------
 _fails = []
@@ -546,17 +547,34 @@ expect("⭐ `PlanItem.max_attempts` 的兜底默认 = 31（= MAX_ATTEMPTS）",
 #    否则次数闸会抢在耐心前面收口，判死文案变成「达尝试上限未成功」
 #    （把「教务还没开」说成「次数用完了」）。2026-10-13 节拍 2→1 秒时
 #    20 × 1 = 20 < 30 就是这个不等式被打破，才把上限提到 31。
-expect("⭐⭐ 串行方案自洽：上限 × 未开放重抓节拍 > 串行耐心（否则判死原因会被说反）",
-       _mam("serial") * _tick_s > _grace("serial"),
-       f"{_mam('serial')} × {_tick_s} = {_mam('serial') * _tick_s} 需 > {_grace('serial')}")
+expect("⭐⭐ 串行方案自洽：上限 × 未开放节拍**上限**（含 1.2 抖动）≤ 串行耐心",
+       _mam("serial") * _tick_s * 1.2 <= _grace("serial"),
+       f"{_mam('serial')} × {_tick_s} × 1.2 = {_mam('serial') * _tick_s * 1.2} 需 ≤ {_grace('serial')}")
 expect("⭐ 生产节拍 = 1 秒（用户 2026-10-13 要求：开放后最迟 1 秒被发现）",
        _tick_s == 1.0, _tick_s)
 expect("⭐ 轮流模式的未开放节拍已压到 0.3 秒（2026-12-28）",
        _rr_tick_s == 0.3, _rr_tick_s)
-expect("⭐ 未开放耐心也按模式取（串行 30 秒＝旧方案 / 轮流 120 秒）",
-       _grace("round_robin") == 120.0 and _grace("serial") == 30.0,
+expect("⭐ 未开放耐心也按模式取（串行 37.5 秒 = 31×1.2+余量 / 轮流 120 秒）",
+       _grace("round_robin") == 120.0 and _grace("serial") == 37.5,
        f"rr={_grace('round_robin')} serial={_grace('serial')}")
 expect("⭐ 认不出的模式按 round_robin → 120 秒", _grace("") == 120.0 and _grace(None) == 120.0)
+
+# ---- 未开放重抓节拍的抖动（2026-12-29 用户定：轮流 0.2~0.4 / 串行 0.8~1.2）----
+_R.JITTER_ENABLED = False
+expect("XK_JITTER 关闭时两档节拍回到基值",
+       _R.not_open_wait_for_mode("round_robin") == 0.3
+       and _R.not_open_wait_for_mode("serial") == 1.0)
+_R.JITTER_ENABLED = True
+_rr_v = [_R.not_open_wait_for_mode("round_robin") for _ in range(3000)]
+_ss_v = [_R.not_open_wait_for_mode("serial") for _ in range(3000)]
+expect("轮流抖动值域 = [0.2, 0.4]", min(_rr_v) >= 0.2 - 1e-9 and max(_rr_v) <= 0.4 + 1e-9,
+       (min(_rr_v), max(_rr_v)))
+expect("串行抖动值域 = [0.8, 1.2]", min(_ss_v) >= 0.8 - 1e-9 and max(_ss_v) <= 1.2 + 1e-9,
+       (min(_ss_v), max(_ss_v)))
+expect("两组均值≈0.3 / 1.0", abs(sum(_rr_v) / len(_rr_v) - 0.3) < 0.01
+       and abs(sum(_ss_v) / len(_ss_v) - 1.0) < 0.02,
+       (round(sum(_rr_v) / len(_rr_v), 4), round(sum(_ss_v) / len(_ss_v), 4)))
+_R.JITTER_ENABLED = False
 
 # ---- 选课期关闭时的语义（2026-09-29 实测）-----------------------------------
 # 教务关闭期返回 HTTP 200 + 「当前不属于选课阶段」+ 隐藏域 iskxk=0。

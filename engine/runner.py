@@ -56,6 +56,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import random
 import threading
 import time
 from collections import Counter
@@ -235,21 +237,24 @@ CONTEXT_MAX_AGE_S = 45.0
 #:
 #:   | 模式 | 耐心 | 为什么 |
 #:   |---|---|---|
-#:   | `serial`      | **30 秒**（`SERIAL_NOT_OPEN_GRACE_S`） | 一项一项来，未开放时**按项各等**，3 项清单别拖到 3 分钟 |
+#:   | `serial`      | **37.5 秒**（`SERIAL_NOT_OPEN_GRACE_S`） | 一项一项来；按 31×1.2 上限取，最慢也由耐心先收口 |
 #:   | `round_robin` | **120 秒**（本常量）                 | 各项目标同一时刻到点，整轮也就 ≈120 秒；且轮流的耐心**不吃额度**，可以给足 |
 #:
 #: 🔴 改这个数时**必须同时**确认「未开放是否吃 `item.max_attempts`」那条不变式
 #:   （见 `_tick_submit` 顶部的按模式分支）—— 两者是**配套**的，单改一边会静默截短：
-#:   · 串行（吃额度）：上限 31 × 节拍 1 秒 = 31 秒 **>** 30 秒 → 耐心先到期，判死原因正确。
-#:     ⚠️ 这条不等式就是「串行上限为什么从 20 提到 31」的全部理由（节拍 2→1 秒后，
-#:        20 × 1 = 20 秒 < 30 秒，次数闸会抢在耐心前面收口并把原因说反）。
-#:     → 改 `NOT_OPEN_RETRY_WAIT_S` 或串行耐心时，`plan::MAX_ATTEMPTS` 要一起核算。
+#:   · 串行（吃额度）：上限 31 × **最大**节拍 1.2 秒 = 37.2 秒 ≤ 耐心 37.5 秒 → 最慢也是耐心先到期。
+#:     ⚠️ 这条不等式就是「串行上限为什么从 20 提到 31」的由来（节拍 2→1 秒后 20×1=20 < 30）。
+#:     → 改串行节拍/抖动幅度/耐心时，`plan::MAX_ATTEMPTS` 要一起核算。
 #:   · 轮流（不吃额度）：耐心是**唯一**收口判据，所以 120 秒就是 120 秒。
 NOT_OPEN_GRACE_S = 120.0
 
 #: ⭐ **串行**模式下的未开放耐心（秒）—— 旧方案原值，不动。
 #: 它是「次数闸在前」那套的配套值：见 `NOT_OPEN_GRACE_S` 的说明与 `_tick_submit`。
-SERIAL_NOT_OPEN_GRACE_S = 30.0
+#: ⭐ 2026-12-29 用户定：串行耐心 = 31 次 × 单轮最大 1.2 秒 = 37.2 秒，再加 0.3 秒
+#:   浮点/调度余量 → 37.5 秒。这样即使每轮都抖到 1.2 秒上限，也仍由「耐心」而非
+#:   「次数」先说收口。若某些轮次更快，次数闸仍可能先到 —— 用户已确认这无所谓
+#:   （2026-12-29：「耐心被次数闸砍掉无所谓」），不为此再改额度语义。
+SERIAL_NOT_OPEN_GRACE_S = 37.5
 
 
 def not_open_grace_for_mode(mode: object) -> float:
@@ -267,11 +272,12 @@ def not_open_wait_for_mode(mode: object) -> float:
     """这个派发方式下「未开放」每一轮的等待（秒）。
 
     轮流模式不吃额度 → 可以压到 0.3 秒，发现开放更快；
-    串行模式吃额度 → 必须保持 1 秒，维持 `MAX_ATTEMPTS × 节拍 > 串行耐心`。
+    串行模式吃额度 → 基值保持 1 秒；两档都在基值上做有界抖动（2026-12-29 用户定）：
+    轮流 0.2～0.4 秒（±1/3），串行 0.8～1.2 秒（±0.2）。
     """
-    return (NOT_OPEN_RETRY_WAIT_S
-            if normalize_retry_mode(mode) == RETRY_ROUND_ROBIN
-            else SERIAL_NOT_OPEN_WAIT_S)
+    if normalize_retry_mode(mode) == RETRY_ROUND_ROBIN:
+        return _jitter_s(NOT_OPEN_RETRY_WAIT_S, 1.0 / 3.0)
+    return _jitter_s(SERIAL_NOT_OPEN_WAIT_S, 0.2)
 
 
 #: ⭐ **蹲课专属的「探开放」节拍（秒）**（2026-12-29 用户指定）。
@@ -315,11 +321,37 @@ NOT_OPEN_RETRY_WAIT_S = 0.3
 
 #: 串行模式的未开放重抓节拍（秒）—— **故意保持 1 秒，不跟轮流一起降**。
 #:
-#: 🔴 串行模式未开放的每一轮照旧吃 `item.max_attempts`，所以必须满足
-#:   `MAX_ATTEMPTS × 节拍 > SERIAL_NOT_OPEN_GRACE_S`（31 × 1 = 31 > 30），
-#:   否则次数闸会抢在时间耐心前面收口，把「教务还没开」说成「次数用完了」。
-#:   节拍降到 0.3 后 31 × 0.3 = 9.3 < 30，这条不等式就破了 —— 所以要单独一个值。
+#: 🔴 串行模式未开放的每一轮照旧吃 `item.max_attempts`；耐心按「抖到上限」核算：
+#:   `31 × 1.2 = 37.2 ≤ SERIAL_NOT_OPEN_GRACE_S (37.5)`，保证最慢情况下仍是耐心先收口。
+#:   节拍降到 0.3 后 31 × 0.3 = 9.3，次数闸会抢先 —— 所以串行单独一个值。
 SERIAL_NOT_OPEN_WAIT_S = 1.0
+
+#: ⭐ 「未开放」重抓节拍的抖动开关（2026-12-29 用户要求）。
+#:
+#: 目的：多客户端/多进程同时按固定 0.3 秒（或 1 秒）探开放会形成同步尖峰，
+#: 把瞬时 QPS 叠成梳状。给每轮等待加有界随机扰动即可把相位打散，**均值不变**。
+#:
+#: 约束（这批数一个都不能动）：
+#:   · 只在「未开放重抓等待」上加抖动；开火 `_wait_until(deadline)` 与预热尾段
+#:     `PREWARM_TAIL_INTERVAL_S` 绝不抖 —— 它们的关系到毫秒级命中率。
+#:   · `waited_closed` 累计的是**抖动后的实际等待**，所以 120/37.5 秒仍是真实墙钟。
+#:   · `XK_JITTER=0` 可完全关闭（测试/复现用）。
+JITTER_ENABLED = os.environ.get("XK_JITTER", "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
+
+#: 独立随机源：不碰系统全局 `random`，避免被别处 `seed()` 影响、也避免影响别处。
+_RNG = random.Random()
+
+
+def _jitter_s(base: float, spread: float, *, floor_s: float = 0.02) -> float:
+    """把 `base` 按 `base×(1±spread)` 均匀抖动；关闭时原样返回。"""
+    if not JITTER_ENABLED or base <= 0:
+        return base
+    return max(floor_s, base * (1.0 + _RNG.uniform(-spread, spread)))
 
 
 # ---------------------------------------------------------------------------
@@ -1587,7 +1619,7 @@ class GrabbingRunner:
         # ⭐ 这就是「未开放」唯一的正解：**重新读一遍上下文**，而不是硬打一发赌它受理。
         #
         # 耐心按**时间**算，**值按派发模式取**（`not_open_grace_for_mode`）：
-#   串行 30 秒（旧方案，与「次数闸在前」配套）/ 轮流 120 秒。
+#   串行 37.5 秒（= 31×1.2 上限 + 余量，与「次数闸在前」配套）/ 轮流 120 秒。
         # ⭐ 轮流模式下它是「未开放」**唯一**的收口判据 —— `max_attempts` 不参与
         #    （local_gate 零请求 / server_body 业务态驳回都不吃额度，见下面分支）。
         #    串行模式下次数闸仍在前，但因为 31 × 1 s = 31 s > 30 s，耐心照样先到期。

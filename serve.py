@@ -651,6 +651,17 @@ def main() -> int:
     )
     p.add_argument("--mock-port", type=int, default=0, help="模拟教务端口（默认自动分配）")
     p.add_argument(
+        "--mock-closed",
+        action="store_true",
+        help="配合 --mock2：以「选课未开放」状态启动（可用控制面板随时开放）。",
+    )
+    p.add_argument(
+        "--mock-open-at",
+        default="",
+        metavar="AT",
+        help="配合 --mock2：预约开放时刻，如 +30 / 20:35:00 / ISO。启动即未开放，到点自动开放。",
+    )
+    p.add_argument(
         "--mock2",
         nargs="?",
         const="state/mock2/dataset.json",
@@ -749,6 +760,14 @@ def main() -> int:
         _sd = pick_state_dir(a.port, bool(a.mock))
     if _sd is not None:
         os.environ["XK_STATE_DIR"] = str(_sd)
+
+    # -- mock2：未开放启动 / 预约开放（控制面板在模拟教务端口 /__mock2__/panel）--
+    if a.mock2:
+        if getattr(a, "mock_closed", False):
+            os.environ["XK_MOCK2_CLOSED"] = "1"
+        if getattr(a, "mock_open_at", ""):
+            os.environ["XK_MOCK2_CLOSED"] = "1"
+            os.environ["XK_MOCK2_OPEN_AT"] = a.mock_open_at
 
     # -- 校园网自动登录：只允许主实例（8720 真实模式）操作开机自启 ----------
     # 隔离实例 / 模拟模式若也能改注册表，跑一次 smoke 就可能把用户真实的开机项
@@ -852,6 +871,14 @@ def main() -> int:
             f"个人课表 {_cnt['personal_slots']} 段"
         )
         print(f"  会话:      已自动建立（{len(sess.client.tabs)} 个课程 Tab）")
+        print(
+            f"  控制面板:  http://127.0.0.1:{_mock2_port}/__mock2__/panel"
+            "（可立即开放 / 预约 N 秒后开放）"
+        )
+        print(
+            "  当前选课:  "
+            + ("未开放（iskxk=0）" if getattr(ds2, "closed", False) else "已开放（iskxk=1）")
+        )
         print("  注意:      选课/退课会真的写进内存（可用 /__mock2__/reset 复位）")
         print("=" * 56)
         print()

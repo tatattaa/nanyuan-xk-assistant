@@ -27,6 +27,7 @@ sys.path.insert(0, ".")
 import core.client as C  # noqa: E402
 import core.http as H  # noqa: E402
 import engine.runner as R  # noqa: E402
+R.JITTER_ENABLED = False   # 用例要可复现，关掉未开放节拍抖动
 from core.errors import FailureKind  # noqa: E402
 from engine import GrabbingRunner, Plan, PlanItem, TaskState  # noqa: E402
 from engine.plan import normalize_retry_mode  # noqa: E402
