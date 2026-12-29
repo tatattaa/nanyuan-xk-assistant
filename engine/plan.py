@@ -17,9 +17,7 @@ from datetime import datetime, timedelta
 
 from engine.events import TaskState
 from core.schedule import (
-    ScheduleEntry,
     Slot,
-    find_conflicts,
     slots_conflict,
     slots_from_dicts,
 )
@@ -98,11 +96,6 @@ def normalize_retry_mode(value: object) -> str:
     """
     key = str(value or "").strip().lower()
     return _RETRY_ALIASES.get(key, RETRY_ROUND_ROBIN)
-
-
-def retry_mode_label(value: object) -> str:
-    """中文标签（日志/界面用），保证「显示的口径」与「实际执行的模式」同源。"""
-    return "轮流发送" if normalize_retry_mode(value) == RETRY_ROUND_ROBIN else "串行"
 
 
 def max_attempts_for_mode(mode: object) -> int:
@@ -387,36 +380,6 @@ class Plan:
         """已解析出可提交 do_id 的项。"""
         return [it for it in self.items if it.do_id]
 
-    def internal_conflicts(self) -> list:
-        """清单**内部**互相冲突的时段（同一门课的不同班不算）。
-
-        用途：启动时给一条提示，并在界面标注「这两项互斥」。
-
-        判定口径 = `core.schedule.is_time_conflict`（星期 + 节次有交集 + **周次有交集**），
-        与执行期 `conflicts_with` 完全一致 —— 提示与执行必须同口径，否则界面说
-        「不冲突」而执行期却跳过了，没法向用户解释。
-        这里用 `find_conflicts`（提示口径，含周次错开的 soft）只是为了让提示更全，
-        真正决定跳过与否的是 `conflicts_with`。
-
-        只比 i 与 j>i，保证同一对冲突**只报一次**（否则 A↔B 会被从两边各数一遍）。
-        """
-        hits = []
-        items = self.items
-        for i, it in enumerate(items):
-            if not it.slots:
-                continue
-            others = [
-                ScheduleEntry(
-                    kch_id=o.kch_id, kcmc=o.kcmc or o.kch_id, slots=o.slots, source="pending"
-                )
-                for j, o in enumerate(items)
-                if j > i and o.slots and o.kch_id != it.kch_id
-            ]
-            if not others:
-                continue
-            hits.extend(find_conflicts(it.slots, others))
-        return hits
-
     def conflicts_with(self, item: PlanItem) -> list[PlanItem]:
         """与 `item` **真的互斥**的其他清单项：星期 + 节次 + **周次**三者都重叠。
 
@@ -510,4 +473,3 @@ class Plan:
             except Exception:
                 continue
         return plan
-

@@ -61,6 +61,12 @@ class Dataset:
         self.personal = data.get("personal") or {}
         self.academic = data.get("academic") or {}
 
+        # 运行期「选课是否开放」开关（控制面 /__mock2__/open|close 可切）。
+        # 初始值也可由环境变量 XK_MOCK2_CLOSED=1 或命令行 --closed 指定。
+        self.closed = os.environ.get("XK_MOCK2_CLOSED", "").strip().lower() in (
+            "1", "true", "yes", "on",
+        )
+
         # 给每个 Tab 合成稳定的 xkkz_id / xkkz_xh（Index 锚点要 5 个参数）
         for t in self.tabs:
             t.setdefault("_xkkz_id", "MOCK2KZ" + str(t.get("kklxdm", "")))
@@ -124,8 +130,9 @@ def build_index_html(ds: Dataset) -> str:
     else:
         start = end = ""
 
+    closed = bool(getattr(ds, "closed", False))
     hidden = {
-        "iskxk": "1",
+        "iskxk": "0" if closed else "1",
         "xm": student,
         "xkxnm": (year.split("-")[0] if year else "2026"),
         "xkxqm": term,
@@ -183,9 +190,12 @@ def build_index_html(ds: Dataset) -> str:
         f'<font id="zdxf">{max_s}</font> 分，已选 '
         f'<font id="yxdxf">{used_s}</font> 分。</div>'
     )
+    body_scope = (
+        '<div id="xkqk">当前不属于选课阶段</div>' if closed else scope
+    )
     return (
         "<html><head><meta charset='utf-8'><title>自主选课</title></head><body>"
-        f"{inputs}{scope}"
+        f"{inputs}{body_scope}"
         f'<div id="kklxdmList">{"".join(anchors)}</div>'
         "</body></html>"
     )
@@ -415,11 +425,33 @@ class Mock2Handler(BaseHTTPRequestHandler):
 
     def _control(self, sub: str, method: str):
         ds = self.dataset
+        if sub.startswith("panel"):
+            cur = "未开放（iskxk=0）" if ds.closed else "已开放（iskxk=1）"
+            page = (
+                "<!doctype html><meta charset='utf-8'><title>模拟教务 · 选课开关</title>"
+                "<body style='font:16px/1.7 system-ui;padding:24px;max-width:520px'>"
+                "<h3>模拟教务 · 选课开关</h3>"
+                f"<p>当前状态：<b style='color:{'#b45309' if ds.closed else '#15803d'}'>{cur}</b></p>"
+                "<p><button onclick=\"f('open')\" style='padding:8px 18px;margin-right:8px'>切到「已开放」</button>"
+                "<button onclick=\"f('close')\" style='padding:8px 18px'>切到「未开放」</button></p>"
+                "<p style='color:#666;font-size:13px'>切换后，抢课助手会在下一轮探测（轮流 0.3 秒 / 串行 1 秒）内发现并继续。</p>"
+                "<script>async function f(a){await fetch('/__mock2__/'+a,{method:'POST'});location.reload()}</script>"
+            )
+            return self._html(page)
+        if sub.startswith("state"):
+            return self._json({"ok": True, "closed": bool(ds.closed)})
+        if sub.startswith("close"):
+            ds.closed = True
+            return self._json({"ok": True, "closed": True})
+        if sub.startswith("open"):
+            ds.closed = False
+            return self._json({"ok": True, "closed": False})
         if sub.startswith("health"):
             return self._json(
                 {
                     "ok": True,
                     "dataset": str(ds.path),
+                    "closed": bool(ds.closed),
                     "counts": {
                         "tabs": len(ds.tabs),
                         "courses": sum(len(v) for v in ds.courses.values()),
@@ -479,8 +511,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8722)
+    ap.add_argument(
+        "--closed", action="store_true",
+        help="以「选课未开放」状态启动（iskxk=0，页面提示当前不属于选课阶段）",
+    )
     args = ap.parse_args(argv)
 
+    if args.closed:
+        os.environ["XK_MOCK2_CLOSED"] = "1"
     httpd, ds = serve(args.dataset, args.host, args.port)
     n_courses = sum(len(v) for v in ds.courses.values())
     n_classes = sum(len(ds.class_items(k)) for k in ds.classes)

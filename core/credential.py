@@ -14,7 +14,7 @@ import json
 import logging
 import urllib.request
 
-from core.config import Credential, DEFAULT_SCHOOL, SchoolProfile
+from core.config import PATH_PUBLIC_KEY, Credential, DEFAULT_SCHOOL, SchoolProfile
 
 logger = logging.getLogger("xk.credential")
 
@@ -239,7 +239,7 @@ def from_password(
         raise RuntimeError(f"学校强制统一身份认证（{auth_url}），账号密码方案不可用，请改用手动 Cookie")
 
     # 2. 取公钥
-    pk_url = sch.url("xtgl/login_getPublicKey.html", with_gnmkdm=False)
+    pk_url = sch.url(PATH_PUBLIC_KEY, with_gnmkdm=False)
     try:
         pk = s.get(pk_url, timeout=timeout).json()
         modulus, exponent = pk["modulus"], pk["exponent"]

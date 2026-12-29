@@ -153,8 +153,8 @@ s, t = call("POST", "/api/conflict", {"items": [{
 d = json.loads(t) if t.strip().startswith("{") else {}
 r1 = (d.get("results") or {}).get("K1") or {}
 check("无会话也能做冲突判定（空对手方 → none）",
-      s == 200 and d.get("known") is False and r1.get("level") == "none",
-      f"(HTTP {s}, known={d.get('known')}, level={r1.get('level')})")
+      s == 200 and d.get("known") is False and r1.get("count") == 0,
+      f"(HTTP {s}, known={d.get('known')}, count={r1.get('count')})")
 check("冲突判定回带解析后的时段（前端要用来画格子）",
       bool(r1.get("slots")) and r1["slots"][0]["weekday"] == 3,
       f"(slots={r1.get('slots')})")
@@ -174,7 +174,7 @@ s, t = call("POST", "/api/conflict", {"items": [{
 d = json.loads(t) if t.strip().startswith("{") else {}
 r2 = (d.get("results") or {}).get("K2") or {}
 check("非法数值的时段被丢弃且请求不挂",
-      s == 200 and r2.get("slots") == [] and r2.get("level") == "none",
+      s == 200 and r2.get("slots") == [] and r2.get("count") == 0,
       f"(HTTP {s}, slots={r2.get('slots')})")
 
 s, t = call("POST", "/api/conflict", {"items": [{"key": "K3", "kch_id": "X3", "slots": ["垃圾"]}]})
@@ -349,24 +349,23 @@ d3 = json.loads(t) if s == 200 else {}
 check("快照带出互斥项对（刷新页面后仍在）",
       d3.get("mutex") == [[0, 1]], f"(mutex={d3.get('mutex')})")
 
-# 17b. 冲突来源标记：`vs`（真撞）与 `vs_soft`（只占位重叠、周次错开）
-#      界面靠这两者分档：与已选真撞→红、与清单内真撞→互斥、其余不报警
+# 17b. 冲突只认真撞：周次重叠才计入 vs；周次错开的同节次不算冲突（2026-12-29 移除 soft 档）
 s, t = call("POST", "/api/conflict", {"items": [
     {"key": "C1", "kch_id": "C1", "slots": [{"weekday": 2, "start": 3, "end": 5,
                                             "weeks": [9], "raw": "星期二第3-5节{9周}"}]},
-    # 21/22 周与清单里 M1{1-17} / M2{9} / M4{18-20} **全都不重叠** → 只能算 soft
+    # 21/22 周与清单里 M1{1-17} / M2{9} / M4{18-20} **全都不重叠** → 不算冲突
     {"key": "C2", "kch_id": "C2", "slots": [{"weekday": 2, "start": 3, "end": 5,
                                             "weeks": [21, 22], "raw": "星期二第3-5节{21-22周}"}]},
 ]})
 d5 = json.loads(t) if t.strip().startswith("{") else {}
 rc = (d5.get("results") or {})
 r1, r2 = rc.get("C1") or {}, rc.get("C2") or {}
-check("真撞（周次重叠）计入 vs、来源是清单内",
-      r1.get("level") == "hard" and "pending" in (r1.get("vs") or []),
-      f"(C1={r1.get('level')}/{r1.get('vs')}/{r1.get('vs_soft')})")
-check("周次全错开的同节次只计入 vs_soft、不进 vs（界面不该报警）",
-      r2.get("level") == "soft" and r2.get("vs") == [] and r2.get("vs_soft") == ["pending"],
-      f"(C2={r2.get('level')}/{r2.get('vs')}/{r2.get('vs_soft')})")
+check("真撞（周次重叠）计入 count/vs、来源是清单内",
+      r1.get("count", 0) >= 1 and "pending" in (r1.get("vs") or []),
+      f"(C1={r1.get('count')}/{r1.get('vs')})")
+check("周次全错开的同节次不算冲突（界面不报警）",
+      r2.get("count") == 0 and r2.get("vs") == [],
+      f"(C2={r2.get('count')}/{r2.get('vs')})")
 
 # 18. 无时段（教学班未解析）的项不参与互斥判定，避免凭缺失信息乱跳过
 s, t = call("POST", "/api/plan", {"items": [

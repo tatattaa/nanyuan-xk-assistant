@@ -302,11 +302,15 @@ class ConflictHit:
     other: Slot  # 对方的时段
     kch_id: str = ""
     kcmc: str = ""
-    source: str = ""  # "selected"（已选） | "pending"（清单）
+    source: str = ""  # "selected"（已选） | "won"（已抢到） | "pending"（清单）
 
     @property
     def source_cn(self) -> str:
-        return {"selected": "已选", "pending": "清单"}.get(self.source, self.source)
+        return {
+            "selected": "已选",
+            "won": "已抢",
+            "pending": "清单",
+        }.get(self.source, self.source)
 
     @property
     def detail(self) -> str:
@@ -396,7 +400,7 @@ class ScheduleEntry:
     jxb_id: str = ""
     yxzrs: str = ""
     jxbrs: str = ""
-    source: str = "selected"  # selected | pending
+    source: str = "selected"  # selected | won | pending
 
     # 退课资格（只有 source="selected" 的行才有意义）。
     # can_drop 的含义严格等于「教务已选列表给这一行渲染的是『退课』按钮而不是『已选』」，

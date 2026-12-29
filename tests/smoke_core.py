@@ -321,15 +321,11 @@ expect("非法 dict 返回 None",
 expect("批量还原时静默丢弃非法项",
        len(slots_from_dicts([_sd, {"weekday": 0}, None, "junk"])) == 1)
 
-# 清单内部冲突检测（界面标注 + 执行期互斥跳过，两者同口径）
+# 执行期互斥判定（`conflicts_with` / `conflict_pairs`）在下方用例里逐条验证。
 _p = Plan()
 _p.add(PlanItem(kch_id="A", kcmc="甲", slots=parse_sksj("星期三第1-2节{1-9周}")))
 _p.add(PlanItem(kch_id="B", kcmc="乙", slots=parse_sksj("星期三第2-3节{1-9周}")))
 _p.add(PlanItem(kch_id="C", kcmc="丙", slots=parse_sksj("星期四第1-2节{1-9周}")))
-_ic = _p.internal_conflicts()
-expect("清单内部冲突被发现", len(_ic) == 1 and _ic[0].level == "hard", f"实际 {len(_ic)} 条")
-expect("无时段的清单项不参与判定",
-       Plan().add(PlanItem(kch_id="D", kcmc="丁")).internal_conflicts() == [])
 
 # 互斥口径：**星期 + 节次有交集 + 周次有交集** 才算真撞
 from core import is_time_conflict, slots_conflict  # noqa: E402
@@ -557,10 +553,10 @@ expect("⭐ 生产节拍 = 1 秒（用户 2026-10-13 要求：开放后最迟 1 
        _tick_s == 1.0, _tick_s)
 expect("⭐ 轮流模式的未开放节拍已压到 0.3 秒（2026-12-28）",
        _rr_tick_s == 0.3, _rr_tick_s)
-expect("⭐ 未开放耐心也按模式取（串行 30 秒＝旧方案 / 轮流 60 秒）",
-       _grace("round_robin") == 60.0 and _grace("serial") == 30.0,
+expect("⭐ 未开放耐心也按模式取（串行 30 秒＝旧方案 / 轮流 120 秒）",
+       _grace("round_robin") == 120.0 and _grace("serial") == 30.0,
        f"rr={_grace('round_robin')} serial={_grace('serial')}")
-expect("⭐ 认不出的模式按 round_robin → 60 秒", _grace("") == 60.0 and _grace(None) == 60.0)
+expect("⭐ 认不出的模式按 round_robin → 120 秒", _grace("") == 120.0 and _grace(None) == 120.0)
 
 # ---- 选课期关闭时的语义（2026-09-29 实测）-----------------------------------
 # 教务关闭期返回 HTTP 200 + 「当前不属于选课阶段」+ 隐藏域 iskxk=0。

@@ -236,7 +236,7 @@ CONTEXT_MAX_AGE_S = 45.0
 #:   | 模式 | 耐心 | 为什么 |
 #:   |---|---|---|
 #:   | `serial`      | **30 秒**（`SERIAL_NOT_OPEN_GRACE_S`） | 一项一项来，未开放时**按项各等**，3 项清单别拖到 3 分钟 |
-#:   | `round_robin` | **60 秒**（本常量）                  | 各项目标同一时刻到点，整轮也就 ≈60 秒；且轮流的耐心**不吃额度**，可以给足 |
+#:   | `round_robin` | **120 秒**（本常量）                 | 各项目标同一时刻到点，整轮也就 ≈120 秒；且轮流的耐心**不吃额度**，可以给足 |
 #:
 #: 🔴 改这个数时**必须同时**确认「未开放是否吃 `item.max_attempts`」那条不变式
 #:   （见 `_tick_submit` 顶部的按模式分支）—— 两者是**配套**的，单改一边会静默截短：
@@ -244,8 +244,8 @@ CONTEXT_MAX_AGE_S = 45.0
 #:     ⚠️ 这条不等式就是「串行上限为什么从 20 提到 31」的全部理由（节拍 2→1 秒后，
 #:        20 × 1 = 20 秒 < 30 秒，次数闸会抢在耐心前面收口并把原因说反）。
 #:     → 改 `NOT_OPEN_RETRY_WAIT_S` 或串行耐心时，`plan::MAX_ATTEMPTS` 要一起核算。
-#:   · 轮流（不吃额度）：耐心是**唯一**收口判据，所以 60 秒就是 60 秒。
-NOT_OPEN_GRACE_S = 60.0
+#:   · 轮流（不吃额度）：耐心是**唯一**收口判据，所以 120 秒就是 120 秒。
+NOT_OPEN_GRACE_S = 120.0
 
 #: ⭐ **串行**模式下的未开放耐心（秒）—— 旧方案原值，不动。
 #: 它是「次数闸在前」那套的配套值：见 `NOT_OPEN_GRACE_S` 的说明与 `_tick_submit`。
@@ -272,6 +272,15 @@ def not_open_wait_for_mode(mode: object) -> float:
     return (NOT_OPEN_RETRY_WAIT_S
             if normalize_retry_mode(mode) == RETRY_ROUND_ROBIN
             else SERIAL_NOT_OPEN_WAIT_S)
+
+
+#: ⭐ **蹲课专属的「探开放」节拍（秒）**（2026-12-29 用户指定）。
+#:
+#: 蹲课是按时间框定的小时级任务，但在选课未开放时提交毫无意义（只会被本地闸门
+#: 挡下）。所以在**每一发之前**先看 `client.is_open`：未开放就按这个节拍重抓一次
+#: 上下文再探，直到开放才转入正常蹲课。1.3 秒是用户明确要求的粒度。
+#: 与 `max_attempts <= 0`（蹲课按时间不按次数）配套：抢课仍走原来的 30/120 秒耐心。
+WAIT_OPEN_PROBE_S = 1.3
 
 #: ⭐ **预热相尾段**（2026-10-13 用户要求「最后 3 秒固定 1 秒」；
 #:   2026-12-28 用户要求「做 1/2/3」后加密为「尾段 250ms 一轮」，再按用户要求收到「最后 2 秒」）。
@@ -386,6 +395,7 @@ class _Tick:
     refreshes: int = 0          # 已重查刷新令牌几次
     ctx_refreshes: int = 0      # 已「重抓上下文再试」几次（未开放耐心，只作日志）
     waited_closed: float = 0.0  # 已在「教务未开放」里耗了多少秒
+    wait_open_logged: bool = False  # 蹲课探开放：是否已记过「尚未开放」那条日志
     finished: bool = False
 
 
@@ -427,6 +437,10 @@ class GrabbingRunner:
         # 为 0 时表示不节流（抢课）。蹲课由 `_dispatch` 依据 `max_attempts <= 0` 打开。
         self._global_interval_s: float = 0.0
         self._global_ready_at: float = 0.0
+        # 蹲课「探开放」的全局节拍：所有蹲课项**共用**同一个探测时刻，避免同一轮里
+        # 每项各 init 一遍（N 项 × 每 1.3 秒 = N 倍上下文请求）。探测结果在共享
+        # 客户端上，一次 init 就够所有项看到 `is_open`。
+        self._last_wait_probe: float = 0.0
         # ⚠️ 整轮只有一个客户端、一条线程在跑写请求。
         # 曾有过「侦察队专用客户端」（`fork()`）用来并行刷令牌，2026-09-30 已删除 ——
         # 刷新令牌会作废手里的旧令牌，跟「先用旧令牌打一发」互斥，见文件头的长注释。
@@ -613,6 +627,7 @@ class GrabbingRunner:
         reason: str = "",
         force: bool = False,
         prefer_kklxdm: str | None = None,
+        quiet: bool = False,
     ) -> bool:
         """把选课上下文刷成「当下这一刻的」。返回 True 表示确实重抓了。
 
@@ -626,6 +641,9 @@ class GrabbingRunner:
         只把 `SESSION_EXPIRED` 上抛：登录态没了是**不可自愈**的，必须让上层
         立刻停下来提示重新登录；其它错误（网络抖动、临时的加密串错误）在预热相
         下一轮再试就是了，没必要整轮判死。
+
+        `quiet=True`：不推「重抓选课上下文」的日志。蹲课每 1.3 秒探一次开放时，
+        每次成功/失败都记一条会把日志刷屏，改由调用方只在「转入/转出等待」时记。
         """
         if not force and not self._context_suspect():
             return False
@@ -638,20 +656,22 @@ class GrabbingRunner:
         except XKError as e:
             if e.kind is FailureKind.SESSION_EXPIRED:
                 raise
+            if not quiet:
+                self._log(
+                    EventType.LOG,
+                    None,
+                    f"重抓选课上下文失败（{e.kind.value}）：{e} —— 沿用现有上下文",
+                )
+            return False
+
+        if not quiet:
             self._log(
                 EventType.LOG,
                 None,
-                f"重抓选课上下文失败（{e.kind.value}）：{e} —— 沿用现有上下文",
+                f"重抓选课上下文（{reason or '超龄'}）："
+                f"选课{'已开放' if self.client.is_open else '未开放'}，"
+                f"{len(getattr(self.client, 'tabs', []) or [])} 个课程类别",
             )
-            return False
-
-        self._log(
-            EventType.LOG,
-            None,
-            f"重抓选课上下文（{reason or '超龄'}）："
-            f"选课{'已开放' if self.client.is_open else '未开放'}，"
-            f"{len(getattr(self.client, 'tabs', []) or [])} 个课程类别",
-        )
         return True
 
     # -- 模式 1：立即执行（原行为，逐项 解析→预检→提交）----------------------
@@ -1228,6 +1248,53 @@ class GrabbingRunner:
             self._give_up(item, tk, "已达总时限，停止")
             return True
 
+        # 🔴 蹲课（按时间不按次数）专属：**每一发之前先探「选课是否已开放」**。
+#   未开放时提交只会被本地闸门挡下、再按 120 秒耐心判死 —— 那是抢课口径；
+        #   蹲课是小时级守候，应当一直按 1.3 秒节拍探到开放为止（2026-12-29 用户要求）。
+        #   探开放 = 重抓一次上下文（Index+Display），与抢课预热同一套判据 `is_open`。
+        if item.max_attempts <= 0 and not getattr(self.client, "is_open", True):
+            if not tk.wait_open_logged:
+                self._log(
+                    EventType.LOG,
+                    item,
+                    f"教务尚未开放选课：蹲课先每 {WAIT_OPEN_PROBE_S:g} 秒探测一次，开放后自动开始",
+                )
+                tk.wait_open_logged = True
+            # 全局共用一个探测节拍：多门蹲课同处未开放期时，每 1.3 秒只 init 一次。
+            now_probe = time.monotonic()
+            if now_probe - self._last_wait_probe >= WAIT_OPEN_PROBE_S:
+                self._last_wait_probe = now_probe
+                try:
+                    self._grab_context(force=True, reason="蹲课探测开放", quiet=True)
+                except XKError as e:
+                    self._handle_fatal(e)
+                    if e.kind is FailureKind.SESSION_EXPIRED:
+                        self._stop.set()
+                    item.state = TaskState.ABORTED
+                    return True
+            if not self.client.is_open:
+                tk.ready_at = max(
+                    time.monotonic(), self._last_wait_probe + WAIT_OPEN_PROBE_S
+                )
+                return False
+            # 刚翻成「已开放」：清零旧账，回到解析→预检→提交流程
+            tk.wait_open_logged = False
+            tk.waited_closed = 0.0
+            tk.phase = _Phase.RESOLVE
+            tk.ready_at = 0.0
+            self._log(EventType.LOG, item, "教务已开放选课，蹲课转入正常循环")
+            # 上下文刚翻绿，手里的 do_jxb_id 是上一阶段（可能几小时前）的，必须换成
+            # 当下这一刻的新令牌 —— 按 jxb_id 回绑同一个班，绝不擅自改用户选的班。
+            if item.do_id:
+                try:
+                    self._refresh_do_id(item)
+                except XKError as e:
+                    self._log(
+                        EventType.LOG,
+                        item,
+                        f"开放后刷新令牌失败：{e} —— 交给正常重试",
+                    )
+
         item.state = TaskState.RUNNING
         while True:
             phase = tk.phase
@@ -1411,7 +1478,7 @@ class GrabbingRunner:
         #
         #   round_robin（轮流）—— **闸门在前**：「教务未开放」时 `submit()` 是被
         #     **本地闸门**挡下的，一个请求都没发；没发出去的请求不该消耗
-        #     `max_attempts`（那道闸管的是**真打出去的写请求**）。于是 60 秒耐心
+#     `max_attempts`（那道闸管的是**真打出去的写请求**）。于是 120 秒耐心
         #     是唯一的收口判据，不会被 `max_attempts` 静默截短。
         #     ⚠️ 不这么写就会重演那个坑：按额度收口且报「达尝试上限未成功」——
         #     把「教务还没开」说成了「次数用完了」。
@@ -1520,7 +1587,7 @@ class GrabbingRunner:
         # ⭐ 这就是「未开放」唯一的正解：**重新读一遍上下文**，而不是硬打一发赌它受理。
         #
         # 耐心按**时间**算，**值按派发模式取**（`not_open_grace_for_mode`）：
-        #   串行 30 秒（旧方案，与「次数闸在前」配套）/ 轮流 60 秒。
+#   串行 30 秒（旧方案，与「次数闸在前」配套）/ 轮流 120 秒。
         # ⭐ 轮流模式下它是「未开放」**唯一**的收口判据 —— `max_attempts` 不参与
         #    （local_gate 零请求 / server_body 业务态驳回都不吃额度，见下面分支）。
         #    串行模式下次数闸仍在前，但因为 31 × 1 s = 31 s > 30 s，耐心照样先到期。
@@ -1536,8 +1603,13 @@ class GrabbingRunner:
         if kind is FailureKind.NOT_OPEN:
             grace = not_open_grace_for_mode(self.plan.retry_mode)
             wait_s = not_open_wait_for_mode(self.plan.retry_mode)
+            # 蹲课（max_attempts <= 0）：不做「耐心判死」，按 1.3 秒节拍一直探到开放。
+            # 抢课仍按 30/120 秒耐心收口。
+            is_wait = item.max_attempts <= 0
+            if is_wait:
+                wait_s = WAIT_OPEN_PROBE_S
             is_server_closed = source == "server_body"
-            if tk.waited_closed >= grace:
+            if not is_wait and tk.waited_closed >= grace:
                 item.state = TaskState.FAILED
                 who = "教务服务端" if is_server_closed else "教务"
                 self._log(
@@ -1553,34 +1625,54 @@ class GrabbingRunner:
             if is_server_closed:
                 # 服务端明确回「未开放」：这一发**已经发出**，只是被业务驳回。
                 #   ① 轮流模式下这种「业务态驳回」不该消耗 max_attempts
-                #      （否则 30 次 × 1 秒会在 60 秒耐心之前先撞上限，把原因说错）；
+            #      （否则 30 次 × 1 秒会在 60 秒耐心之前先撞上限，把原因说错）；
                 #   ② 浏览页上下文本来就是 open（iskxk=1），再 init 一遍也不会变，
                 #      不必每轮重抓两跳，直接按节拍再探即可。
                 if not serial_mode and item.attempts > 0:
                     item.attempts -= 1
                 tk.waited_closed += wait_s
                 tk.ready_at = time.monotonic() + wait_s
-                self._log(
-                    EventType.LOG,
-                    item,
-                    f"教务服务端返回未开放（请求已发出、被业务驳回），保持等待"
-                    f"（还剩 {max(grace - tk.waited_closed, 0):.0f} 秒耐心）",
-                )
+                if is_wait:
+                    if not tk.wait_open_logged:
+                        self._log(
+                            EventType.LOG,
+                            item,
+                            f"教务服务端返回未开放：蹲课按 {WAIT_OPEN_PROBE_S:g} 秒节拍继续探测",
+                        )
+                        tk.wait_open_logged = True
+                else:
+                    self._log(
+                        EventType.LOG,
+                        item,
+                        f"教务服务端返回未开放（请求已发出、被业务驳回），保持等待"
+                        f"（还剩 {max(grace - tk.waited_closed, 0):.0f} 秒耐心）",
+                    )
                 return _NEXT
 
             tk.ctx_refreshes += 1
-            self._log(
-                EventType.LOG,
-                item,
-                f"提交被本地闸门挡下（教务未开放），重抓上下文后重试"
-                f"（第 {tk.ctx_refreshes} 次，还剩 "
-                f"{max(grace - tk.waited_closed, 0):.0f} 秒耐心）",
-            )
+            if is_wait and not tk.wait_open_logged:
+                # 蹲课：按 1.3 秒节拍重探，这条只记一次，避免每 1.3 秒刷屏
+                self._log(
+                    EventType.LOG,
+                    item,
+                    f"教务未开放：蹲课按 {WAIT_OPEN_PROBE_S:g} 秒节拍继续探测",
+                )
+                tk.wait_open_logged = True
+            elif not is_wait:
+                self._log(
+                    EventType.LOG,
+                    item,
+                    f"提交被本地闸门挡下（教务未开放），重抓上下文后重试"
+                    f"（第 {tk.ctx_refreshes} 次，还剩 "
+                    f"{max(grace - tk.waited_closed, 0):.0f} 秒耐心）",
+                )
             was_open = self.client.is_open
             # ⚠️ 手里这个上下文必须由**本线程自己**刷：闸门看的是
             # `self.client.is_open`，其它任何客户端刷出「已开放」都不等于我们这边开了。
             try:
-                self._grab_context(force=True, reason="提交被本地闸门挡下")
+                self._grab_context(
+                    force=True, reason="提交被本地闸门挡下", quiet=is_wait
+                )
             except XKError as e:
                 # 与 _tick_resolve 的 SESSION_EXPIRED 分支同口径（2026-10-24）：
                 # 会话失效不可自愈，整轮停而不是让剩余项对着死会话烧额度。
@@ -1592,6 +1684,7 @@ class GrabbingRunner:
             if self.client.is_open and not was_open:
                 # 刚刚才翻成「已开放」→ 开放前攒的那些等待都是旧账，一笔勾销
                 tk.waited_closed = 0.0
+                tk.wait_open_logged = False
                 self._log(
                     EventType.LOG,
                     item,

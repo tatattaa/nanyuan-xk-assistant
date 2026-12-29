@@ -25,8 +25,6 @@ from .detector import (
 
 logger = logging.getLogger("xk.net")
 
-PORTAL_PORTS = (801, 80)
-
 # 拿到 IP 后等门户就绪的时长。开机切网后 DNS / 路由需要几秒才稳，
 # 一次探测失败不代表没有门户（2026-10-27 实测被这个坑到）。
 PORTAL_WAIT_S = 45.0

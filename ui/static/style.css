@@ -994,18 +994,14 @@ button.tiny { padding: 3px 8px; font-size: 12px; }
   box-shadow: inset 0 0 0 1px rgba(192, 125, 0, .38);
 }
 
-/* 与已选（或清单内其他待选）节次占位重叠、但**周次错开**：浅琥珀 + 虚线边。
-   明明不撞，只是节次位置看着重叠，所以只做最轻的提示（用户 2026-09-30 要求恢复）。 */
-.slot.soft {
-  background: var(--amber-weak); color: #8a5a00;
-  border-color: var(--amber);
-  border-left-style: dashed;
-}
-
-/* 与**已选**星期/节次/周次全撞：红底 —— 这一档确实该醒目 */
+/* 与**已选**星期/节次/周次全撞：红底 —— 这一档确实该醒目（用户要求保留红色警告）。 */
 .slot.hard {
   background: var(--red-weak); border-color: var(--red); color: #8f2318;
   box-shadow: inset 0 0 0 1px #f3b8b2;
+}
+/* 同时撞「已选」和「清单内其他待选」：红底之外加一圈琥珀虚线，黄色那条不许消失 */
+.slot.hard.both {
+  box-shadow: inset 0 0 0 1px #f3b8b2, inset 0 0 0 2px var(--amber);
 }
 
 /* ---------- 已选课程明细 ---------- */
@@ -1086,7 +1082,7 @@ button.tiny { padding: 3px 8px; font-size: 12px; }
   white-space: nowrap;
 }
 
-/* 冲突相关的按钮与提示 */
+/* 冲突相关的按钮与提示（与已选撞 = 红色；清单内互斥 = 黄色） */
 button.conflict {
   background: var(--red-weak);
   border-color: #f5c6c2;
@@ -1193,12 +1189,12 @@ button.added:not(:disabled):hover { background: #d3efdd; border-color: #9fd4b5; 
   margin-top: 4px;
   line-height: 1.55;
 }
-.cls-warn.soft {
+/* 只与**清单内其他待选**撞时间 → 黄色提醒（与「已选」的红色警告区分开） */
+.cls-warn.mutex {
   color: #8a5a00;
   background: var(--amber-weak);
   border-left-color: var(--amber);
 }
-
 /* ==========================================================================
    学分条 —— 教务选课首页的「本学期选课要求」+ 清单待加选学分
    为什么值得占一行：教务驳回的头号原因就是「超过本学期最高选课学分限制」，

@@ -1225,6 +1225,17 @@ def create_app() -> FastAPI:
 
             warning = ""
             plan = RUNTIME.plan
+            # ⭐ 退课成功 → 这门课已经不是「已抢」。若它还留在清单里（state=WON），
+            # 必须把状态退回 PENDING：否则课程卡 / 课表会一直显示「已抢」，
+            # 用户看到的就是「已经退课了，已抢信息还在」（2026-12-29 用户报）。
+            if res["success"] and plan:
+                demoted = False
+                for it in plan.items:
+                    if it.kch_id == kch_id and it.state is TaskState.WON:
+                        it.state = TaskState.PENDING
+                        demoted = True
+                if demoted:
+                    RUNTIME.set_plan(plan)   # 落盘 + 版本号 +1，前端轮询会跟上
             if res["success"] and plan:
                 for idx, it in enumerate(plan.items, start=1):
                     if it.kch_id == kch_id:
@@ -1262,16 +1273,16 @@ def create_app() -> FastAPI:
 
         对手方 = 已选课程缓存 + 当前抢课清单（都在本进程内存里，不发任何外部请求）。
 
-        返回四样东西，口径不同，别混用：
-          `level`   —— **提示口径**：`hard`（周次也重叠，真撞）/ `soft`（节次占位重叠
-                       但周次错开）/ `none`。界面据此决定红还是黄。
-          `vs`      —— 只统计 `hard` 命中的来源：`selected`（已选）/ `pending`（清单里
-                       其他待选）。这是**互斥口径**，与 `Plan.conflict_pairs` 一致，
-                       界面据此标「⇄ 互斥」，执行期据此跳过提交。
-          `vs_soft` —— 只统计 `soft` 命中的来源。界面靠它区分
-                       「与已选节次占位重叠」（要提醒）与
-                       「只与清单内其他待选占位重叠、周次错开」（不算冲突，不该报警）。
-          `hits`    —— 前 6 条明细，供界面说清「跟谁撞了」。
+        只认**真冲突**（星期 + 节次 + 周次都重叠，`level == "hard"`）；周次错开的
+        节次占位重叠不算冲突（2026-12-29 用户要求移除该档）。
+
+        返回：
+          `count` —— 命中的真冲突条数。
+          `vs`    —— 命中来源：`selected`（已选）/ `won`（本轮已抢到）/
+                     `pending`（清单里其他待选）。
+                     这是**互斥口径**，与 `Plan.conflict_pairs` 一致，
+                     界面据此标「⇄ 互斥」，执行期据此跳过提交。
+          `hits`  —— 前 6 条明细，供界面说清「跟谁撞了」。
         """
         known = RUNTIME.known_entries()
         loaded = RUNTIME.selected is not None
@@ -1279,18 +1290,31 @@ def create_app() -> FastAPI:
         for it in body.items:
             key = it.key or it.kch_id
             slots = slots_from_dicts(it.slots)
-            hits = find_conflicts(slots, known, exclude_kch=it.kch_id)
-            levels = {h.level for h in hits}
-            hard_sources = {h.source for h in hits if h.level == "hard" and h.source}
-            soft_sources = {h.source for h in hits if h.level == "soft" and h.source}
+            # ⚠️ 不能再用 exclude_kch=it.kch_id 把整门课都排除掉：那会把
+            # 「这门课我已经抢到了」这种最该提示的情况一并吞掉（用户 2026-12-29
+            # 报：深度学习基础已抢，搜索页什么都不显示 —— 就是同 kch 被整门排除）。
+            # 只排除**同课清单内其他待选班**（同课多班允许共存，不该互相报冲突），
+            # 已选/已抢的同课记录必须保留。
+            hits = [h for h in find_conflicts(slots, known)
+                    if h.level == "hard"
+                    and not (h.source == "pending" and h.kch_id == it.kch_id)]
+            # 同一门课可能同时出现在「已选缓存」和「本轮已抢到的清单项」里
+            # （抢到后缓存刷新前就是这样）—— 按 课程 + 对方时段 去重，别把同一处
+            # 冲突报两遍。
+            seen: set = set()
+            unique = []
+            for h in hits:
+                k = (h.kch_id, h.other.weekday, h.other.start, h.other.end,
+                     h.other.weeks)
+                if k in seen:
+                    continue
+                seen.add(k)
+                unique.append(h)
+            hits = unique
+            hard_sources = {h.source for h in hits if h.source}
             results[key] = {
-                "level": "hard" if "hard" in levels else ("soft" if "soft" in levels else "none"),
                 "count": len(hits),
-                # 真撞（周次也重叠）撞到了谁；含周次错开的 soft 不算，否则会出现
-                # 「界面标互斥、清单却不认」或反过来的不一致
                 "vs": sorted(hard_sources),
-                # 只占位重叠、周次错开的撞到了谁
-                "vs_soft": sorted(soft_sources),
                 "hits": [h.as_dict() for h in hits[:6]],
                 "slots": [s.as_dict() for s in slots],
             }

@@ -21,6 +21,8 @@ from html.parser import HTMLParser
 
 from core.clock import ServerClock
 from core.config import (
+    CANCEL_MSG,
+    CANCEL_OK,
     CLASS_FIELDS,
     DEFAULT_PAGE_STEP,
     DEFAULT_SCHOOL,
@@ -1619,14 +1621,11 @@ class ZfClient:
         # 卡住时快速放掉，让用户立刻看到「结果未知，请刷新确认」，而不是干等 30 秒。
         resp = self.http.post(url, body, timeout=TIMEOUT_CRITICAL)
         raw = (resp.text or "").strip().strip('"')
-        MSG = {
-            "1": "退课成功",
-            "2": "退课失败：服务器繁忙",
-            "3": "退课失败：出现未知异常",
-            "4": "退课失败：非法访问",
-            "5": "退课失败：校验不通过，请刷新网页后重试",
+        return {
+            "success": raw == CANCEL_OK,
+            "code": raw,
+            "msg": CANCEL_MSG.get(raw, raw[:200]),
         }
-        return {"success": raw == "1", "code": raw, "msg": MSG.get(raw, raw[:200])}
 
 
 def parse_full_msg(msg: str) -> dict[str, str] | None:

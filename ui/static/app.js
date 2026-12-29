@@ -67,7 +67,7 @@ function applyModeAttempts() {
 //: 🔴 **唯一权威就是这三行** —— 标题旁的版本徽章、页面最底部的页脚，
 //:    都由 `fillVersionFooter()` 从这里注入（index.html 里只放空壳 `data-ver` / `data-footer`）。
 //:    **改版本号只改 `APP_VERSION` 一处**，别去 HTML 里再写一遍（那必然漏改）。
-const APP_VERSION = 'v1.3.1';
+const APP_VERSION = 'v1.3.2';
 const SCHOOL_SYS = '正方教务系统 V-9.0';
 const DISCLAIMER =
   '本工具仅供个人学习与技术研究使用，非学校官方工具，与学校及教务部门无关。' +
@@ -400,6 +400,14 @@ async function refreshState(opts) {
       renderTimetable();
     }
 
+    // ⭐ 教务刚开放（未开放 → 已开放）：把界面里还挂着的「离线数据」切成实时。
+    //    否则用户先在未开放期看了落盘课程 / 展开过落盘教学班，开放后这些行会
+    //    一直挂着「📂 离线数据 —— 教务当前查不到教学班」的横幅：看着像教务还查
+    //    不到，其实是没人去重取。只在这种翻转时做一次，平日轮询不动。
+    if (prevIsOpen === false && S.isOpen === true) {
+      autoSwitchOfflineToLive();
+    }
+
     // 时钟：定时开抢的命根子
     S.clock = s.clock || null;
     S.schedule = s.schedule || null;
@@ -493,7 +501,18 @@ async function refreshState(opts) {
         budget_s: it.budget_s || 0,
         precheck: it.precheck !== false,
         slots: it.slots || [],       // 课表要用它画「待选」那一层
+        // 运行态：本轮抢到（won）要让课程卡立刻显示「已抢」胶囊，
+        // 不能等 /api/selected 下次刷新（教务那边有延迟）。
+        state: it.state || '',
       }));
+      // 本轮新抢到的课 → 课程卡/教学班行上的「已抢」要立即出现。
+      const wonKey = S.plan.filter((p) => p.state === 'won')
+        .map((p) => p.jxb_id || p.kch_id).sort().join('|');
+      if (wonKey !== S.wonKey) {
+        S.wonKey = wonKey;
+        try { refreshCourseBadges(); } catch (_) { /* 列表还没渲染 */ }
+        try { rerenderExpanded(); } catch (_) { /* 没有展开项 */ }
+      }
       S.mutex = (s.mutex || []).slice();
       // 派发方式跟着**服务端那份**走：它是落盘的（Plan.retry_mode），刷新页面后
       // 界面必须显示服务端真正会用的模式，否则用户以为选了「轮流发送」而实际在串行。
@@ -532,6 +551,33 @@ async function refreshState(opts) {
       // 没重新载入就不动 S.planRev：这里只可能是「响应比当前版本旧」的陈旧轮询，
       // 把版本号记低一点只会让我们拿旧号去提交、被自己挡在 409 上。
       S.mutex = s.mutex || S.mutex;
+    }
+
+    // ⭐ 抢课每轮的运行态（pending → running → won）**不触发 plan_rev**，所以上面
+    //   「版本号变了才重载」那段不会执行。这里每轮把最新 state 回填到本地清单，
+    //   否则刚抢到的课要刷新页面才会亮「已抢」（用户 2026-12-29 报）。
+    //   只同步 state，不碰用户在界面上正在编辑的其它字段。
+    if (S.hydrated && Array.isArray(s.items) && S.plan.length) {
+      const liveById = new Map();
+      for (const it of s.items) {
+        const k = it.jxb_id || it.do_id || it.kch_id;
+        if (k) liveById.set(k, it);
+      }
+      let stChanged = false;
+      for (const p of S.plan) {
+        const m = liveById.get(p.jxb_id || p.do_id || p.kch_id);
+        if (m && m.state && m.state !== p.state) { p.state = m.state; stChanged = true; }
+      }
+      if (stChanged) {
+        const wonKey = S.plan.filter((p) => p.state === 'won')
+          .map((p) => p.jxb_id || p.kch_id).sort().join('|');
+        if (wonKey !== S.wonKey) {
+          S.wonKey = wonKey;
+          try { refreshCourseBadges(); } catch (_) {}
+          try { rerenderExpanded(); } catch (_) {}
+        }
+        renderTimetable();
+      }
     }
 
     if (s.items && s.items.length) renderTaskList(s.items);
@@ -581,6 +627,14 @@ async function refreshState(opts) {
         const m = live.find((x) => (p.do_id && x.do_id === p.do_id)
           || (!p.do_id && x.kch_id === p.kch_id));
         if (m) { p.state = m.state || 'pending'; p.attempts = m.attempts || 0; }
+      }
+      // 蹲到名额 → 搜索卡片上的「已抢」也要立刻亮（蹲课清单不属于抢课清单）。
+      const waitWonKey = S.wait.filter((w) => w.state === 'won')
+        .map((w) => w.jxb_id || w.kch_id).sort().join('|');
+      if (waitWonKey !== S.waitWonKey) {
+        S.waitWonKey = waitWonKey;
+        try { refreshCourseBadges(); } catch (_) {}
+        try { rerenderExpanded(); } catch (_) {}
       }
     }
     S.waitInterval = (s.wait_interval_ms === 800 || s.wait_interval_ms === 1000)
@@ -1724,6 +1778,12 @@ async function doSearch(opts) {
                         + '&tab_index=' + ti + '&size=200'
                         + (filter.query ? '&' + filter.query : ''));
     S.courses = groupByCourse(r.rows || []);
+    // 「已选」缓存必须是**当下**的：课程卡上的「已抢/已选」徽章、冲突提醒都靠它。
+    // 用户可能在官方教务里刚抢到课，再回来搜——缓存不刷新就会漏掉这门课
+    // （2026-12-29 用户报：深度学习基础已抢，搜索页什么都不显示）。
+    if (!S.selectedLoaded || Date.now() - (S.selectedAt || 0) > 8000) {
+      try { await loadSelected(true); } catch (_) { /* 读不到已选不影响搜索 */ }
+    }
     // 列表整个换了一批 → 旧的教学班展开格全部作废。
     // ⚠️ 必须清：`S.expanded` 的 key 是 `cls-<下标>`，而下标在新列表里指向**别的课**，
     //    留着会让「清单变化后重算冲突」拿着别的课的教学班去算。
@@ -2369,6 +2429,9 @@ async function doDrop(kchId, jxbmc) {
   } finally {
     // 退没退成，都以教务为准重拉一遍：课表 / 冲突 / 按钮状态一起刷新
     await loadSelected(true);
+    // 「已抢」胶囊与教学班徽章也要立刻跟着退课结果更新，别等下一次搜索。
+    try { refreshCourseBadges(); } catch (_) {}
+    try { rerenderExpanded(); } catch (_) {}
     if (S.plan.length) await refreshPlanConflicts();
     else renderTimetable();
   }
@@ -2498,12 +2561,22 @@ function timetableEntries() {
   //   未开放 → S.personalTt（教务「个人课表查询」，见 loadPersonalTimetable）
   //   未开放期已选接口本来就查不到东西，混着画只会重复。
   const baseCourses = (S.isOpen === false) ? (S.personalTt || []) : S.selected;
+  // 跨数据源去重：同一门课在「已选」和「清单」里都出现时，只画一块。
+  const seenSig = new Map();     // kch_id -> Set(时段签名)
   for (const c of baseCourses) {
     out.push({
-      kind: 'selected',
+      // ⭐ 教务「已选」里能退课（can_drop）的才是我们抢到的 —— 标成「已抢」。
+      //    之前一律标 selected，导致已抢课程在课表里显示成「已选」（用户 2026-12-29 报）。
+      kind: c.can_drop ? 'won' : 'selected',
       key: c.kch_id, kch_id: c.kch_id,
       kcmc: c.kcmc, meta: c.jsxx, addr: c.jxdd_text, slots: c.slots || [],
     });
+    const sig = slotsSig(c.slots);
+    if (sig) {
+      const per = seenSig.get(c.kch_id) || new Set();
+      per.add(sig);
+      seenSig.set(c.kch_id, per);
+    }
   }
   // ⭐ 清单的「待选」那一层：同一门课押了多个班时，**时段完全相同的只画一块**
   //    （2026-10-13 放开同课多班后必须做）：
@@ -2511,47 +2584,53 @@ function timetableEntries() {
   //    叠出两三块一模一样的色块 —— 看起来像冲突，其实只是同一个时段被数了两遍。
   //    ⚠️ 时段**不同**的班照常各画一块：抢到哪个班这门课就落在哪个时段，
   //    藏起来会让用户看不到自己到底押了什么。
-  const seenSig = new Map();     // kch_id -> Set(时段签名)
   for (const p of S.plan) {
     const sig = slotsSig(p.slots);
     if (sig) {
       const per = seenSig.get(p.kch_id) || new Set();
-      if (per.has(sig)) continue;      // 同课同时段 → 跳过，别重复画
+      if (per.has(sig)) continue;      // 同课同时段（含与已选重复）→ 跳过，别重复画
       per.add(sig);
       seenSig.set(p.kch_id, per);
     }
     out.push({
-      kind: 'pending', key: planKey(p), kch_id: p.kch_id,
+      // ⭐ 本轮已抢到（state=won）的清单项同样是「已抢」，不是「待选」；
+      //    否则刚抢到、教务已选还没同步时，课表会把它画成待选（用户 2026-12-29 报）。
+      kind: p.state === 'won' ? 'won' : 'pending', key: planKey(p), kch_id: p.kch_id,
       kcmc: p.kcmc, meta: p.jsxx, addr: p.jxdd || '', slots: p.slots || [],
     });
   }
   return out;
 }
 
-function levelOf(key) {
-  const c = S.conflicts[key];
-  return c ? c.level : 'none';
-}
-
-/* 冲突标记的**四种**视觉状态：
+/* 冲突标记的**三种**视觉状态（2026-12-29 按用户要求移除「节次冲突/节次占位重叠」一档，
+   只保留真正的时间冲突与互斥）：
      none   —— 没冲突。
-     soft   —— 与**已选**（或清单内其他待选）节次占位重叠、但**周次错开** → 实际不撞，
-               只做浅色提示（用户 2026-09-30 要求恢复此项图例）。
      mutex  —— 与「清单里的其他待选课」**真的**撞时间（星期+节次+周次都重叠）。
                这是用户自己押的注，属于正常操作，标记成互斥即可，不该看起来像报错。
      hard   —— 与**已选/已抢**星期/节次/周次全撞（基本抢不上）。
 
-   判据是后端 /api/conflict 的 `vs`（只统计 hard 命中）与 `vs_soft`（只统计 soft 命中）。
+   判据是后端 /api/conflict 的 `vs`（只统计 hard 命中）。
    必须带来源：`hits` 被截断到 6 条不能自己数，而且「撞已选」与「撞清单内其他待选」
    的严重程度完全不同。`vs` 的判定与 `Plan.conflict_pairs`（执行期真正跳过的那些）一致。 */
+/* 冲突来源拆开看：同一门班可能**同时**撞「已选」和「清单内其他待选」。
+   `markOf` 只给主色调（已选优先红），但界面必须把两条都亮出来，
+   否则同时撞时会只剩红色、黄色那条像凭空消失了（2026-12-29 用户报）。 */
+function conflictFlags(key) {
+  const c = S.conflicts[key];
+  const vs = (c && c.vs) || [];
+    // sel = 与「已选」或「本轮已抢到」撞 —— 两者都实打实占着课表，同属红档。
+    return {
+      sel: vs.includes('selected') || vs.includes('won'),
+      pend: vs.includes('pending'),
+    };
+}
+
 function markOf(key) {
   const c = S.conflicts[key];
   if (!c || !c.hits || !c.hits.length) return 'none';
-  const vs = c.vs || [];
-  const soft = c.vs_soft || [];
-  if (vs.includes('selected')) return 'hard';       // 与已选（含已抢）真撞
-  if (vs.includes('pending')) return 'mutex';       // 与清单内其他待选真撞 → 互斥押注
-  if (soft.length) return 'soft';                   // 仅占位重叠、周次错开 → 浅色提示
+  const f = conflictFlags(key);
+  if (f.sel) return 'hard';                         // 与已选（含已抢）真撞
+  if (f.pend) return 'mutex';                       // 与清单内其他待选真撞 → 互斥押注
   return 'none';
 }
 
@@ -2581,6 +2660,68 @@ function isInWait(jxb, kch) {
   return S.wait.some((p) => {
     if (p.jxb_id && jxb.jxb_id) return p.jxb_id === jxb.jxb_id;
     return jxb.do_id ? p.do_id === jxb.do_id : (!p.do_id && p.kch_id === kch);
+  });
+}
+
+/* 已选缓存里属于这门课的所有记录（可能多条：同课不同班都选过的情况很少，但存在）。
+   `can_drop=True` = 教务给「退课」按钮 = 我们自己抢到的；否则是学校预置/统一选的。 */
+function selectedEntriesForKch(kch) {
+  const k = kch || '';
+  return (S.selected || []).filter((e) => (e.kch_id || '') === k);
+}
+
+/* 这个教学班本身是不是已经在「已选」里（按 jxb_id 稳比，退而 compare do_id）。 */
+function selectedClassOf(jxb, kch) {
+  for (const e of selectedEntriesForKch(kch)) {
+    if (e.jxb_id && jxb.jxb_id && e.jxb_id === jxb.jxb_id) return e;
+    if (e.do_id && jxb.do_id && e.do_id === jxb.do_id) return e;
+  }
+  return null;
+}
+
+/* 本轮清单里已经抢到的项（state=won）—— 刚抢到、教务「已选」还没同步时，
+   靠它让「已抢」胶囊立刻出现，不用等下一次 /api/selected。 */
+function wonPlanForKch(kch) {
+  const k = kch || '';
+  return (S.plan || []).filter((p) => p.state === 'won' && p.kch_id === k);
+}
+
+/* 蹲课清单里已经蹲到的项（state=won）。蹲课抢到的课同样要在这门课的
+   搜索卡片上亮「已抢」——它不写进抢课清单，只写进 wait 清单。 */
+function wonWaitForKch(kch) {
+  const k = kch || '';
+  return (S.wait || []).filter((w) => w.state === 'won' && w.kch_id === k);
+}
+
+/* 课程行右侧胶囊：已抢 > 已选 > 无。返回 {show,text,title}。 */
+function courseBadgeOf(kch) {
+  const selList = selectedEntriesForKch(kch);
+  const planWon = wonPlanForKch(kch).length > 0 || wonWaitForKch(kch).length > 0;
+  if (planWon || selList.some((e) => e.can_drop)) {
+    return { show: true, text: '已抢', title: '这门课你已经抢到' };
+  }
+  if (selList.length) {
+    return { show: true, text: '已选', title: '这门课已在已选里（学校预置/统一选）' };
+  }
+  return { show: false, text: '', title: '' };
+}
+
+/* 轮询发现「本轮抢到了」时，就地更新所有课程卡上的胶囊（不重建列表，
+   否则展开着的教学班会全被收起）。 */
+function refreshCourseBadges() {
+  document.querySelectorAll('#courseList .item[data-kch]').forEach((el) => {
+    const kch = el.dataset.kch || '';
+    const b = courseBadgeOf(kch);
+    let span = el.querySelector('.title .sel-badge');
+    if (!b.show) { if (span) span.remove(); return; }
+    if (!span) {
+      span = document.createElement('span');
+      span.className = 'pill won sel-badge';
+      const title = el.querySelector('.title');
+      if (title) title.appendChild(span);
+    }
+    span.textContent = b.text;
+    span.title = b.title;
   });
 }
 
@@ -2985,15 +3126,16 @@ function renderTimetable() {
 /* 课表格子。已抢绿、已选蓝、待选橙；待选再叠一层冲突标记（见 markOf）。 */
 function chipHtml({ e, s }) {
   const mark = e.kind === 'pending' ? markOf(e.key) : 'none';
-  const cls = e.kind === 'pending' ? (mark === 'none' ? 'pending' : mark) : e.kind;
+  const _f = e.kind === 'pending' ? conflictFlags(e.key) : { sel: false, pend: false };
+  const _both = _f.sel && _f.pend;
+  const cls = e.kind === 'pending'
+    ? (mark === 'none' ? 'pending' : mark) + (_both ? ' both' : '')
+    : e.kind;
   const head = [e.addr, e.meta].filter(Boolean).join(' · ');
-  const tag = mark === 'hard' ? '⚠ 与已选时间冲突'
-            : mark === 'mutex' ? '⇄ 与清单内其他待选真的撞了'
+  const tag = _both ? '⚠ 与已选冲突 · ⇄ 清单内互斥'
+            : _f.sel ? '⚠ 与已选时间冲突'
+            : _f.pend ? '⇄ 与清单内其他待选真的撞了'
             : '';
-  // 不标色但值得一提：只与清单内其他待选「占位重叠、周次错开」——不算冲突、不参与互斥
-  const quiet = (e.kind === 'pending' && mark === 'none'
-                 && (((S.conflicts[e.key] || {}).vs_soft) || []).length)
-    ? '（与清单内其他课节次占位重叠、周次错开，实际不撞，不参与互斥）' : '';
   const kindCn = e.kind === 'pending' ? '待选（抢课清单）'
                : e.kind === 'won' ? '已抢（能退课 = 抢到手，教务仍留有退课入口）'
                : '已选（教务未提供退课入口，非抢课所得）';
@@ -3004,8 +3146,7 @@ function chipHtml({ e, s }) {
     head,
     kindCn,
     tag,
-    quiet,
-    mark === 'mutex' ? '星期+节次+周次都重叠，只能上成其中一门：谁先抢到，另一门自动不再提交' : '',
+    _f.pend ? '星期+节次+周次都重叠，只能上成其中一门：谁先抢到，另一门自动不再提交' : '',
   ].filter(Boolean).join('\n');
   // ⚠️ 两条副信息必须包在**同一个 `.meta`** 里 —— 格子里它们要能**自然回流**：
   //    内容短就并成一行（`节次·周次 · 地点`），长就自己折行，一个字符都不省略。
@@ -3087,9 +3228,8 @@ function renderTTWeeks(weeks) {
 // ---------- 冲突判定 ----------
 
 /* 对手方 = 已选课程 + 抢课清单里的其他课（都在后端内存里，不发外部请求）。
-   硬冲突（星期 + 节次 + 周次都重叠）→ 拦下，不给加。
-   软冲突（节次重叠但周次错开）→ 放行，但提示一句：
-   我校教务在提交时自己也查冲突，判定口径可能只看节次，所以不能保证一定过。 */
+   时间冲突（星期 + 节次 + 周次都重叠）→ 拦下，不给加。
+   （2026-12-29 用户要求：不再提示「节次占位重叠、周次错开」这一类，界面只保留真正的时间冲突。） */
 
 async function checkConflicts(candidates) {
   if (!candidates.length) return { known: S.conflictsKnown, results: {} };
@@ -3144,13 +3284,19 @@ function renderCourses(rows) {
     const name = r.kcmc || '(未命名)';
     const extra = ` · ${r.jxb_count || 0} 个教学班${r.kch ? ' · ' + esc(r.kch) : ''}`;
     const warn = (r.cxbj === '1') ? ' <span class="pill warn"><span class="dot"></span>重修</span>' : '';
+    // 课程层的「已抢 / 已选」徽章：不用展开教学班，一眼就知道这门课已在名下。
+    // 已抢优先于已选；本轮刚抢到的（清单 state=won）即使教务「已选」还没同步也算。
+    const badge = courseBadgeOf(kch);
+    const selBadge = badge.show
+      ? ` <span class="pill won sel-badge" title="${esc(badge.title)}">${esc(badge.text)}</span>`
+      : '';
     // 学分徽章：与已选列表同一套样式，扫一眼就知道这门课占多少学分
     const xfv = (r.xf === undefined || r.xf === null) ? '' : String(r.xf).trim();
     const xf = xfv ? `<span class="xf-badge">${esc(xfv)}<em>学分</em></span>` : '';
-    return `<div class="item clickable" data-course="${i}"
+      return `<div class="item clickable" data-course="${i}" data-kch="${esc(kch)}"
                  title="点这一格任意处都能展开选班（等价于右侧「选班」按钮）">
       <div class="main">
-        <div class="title">${esc(name)}${xf}${warn}</div>
+        <div class="title">${esc(name)}${xf}${selBadge}${warn}</div>
         <div class="meta">${esc(kch)}${extra}</div>
         <div class="classes" id="cls-${i}"></div>
       </div>
@@ -3225,10 +3371,11 @@ async function expandClasses(i, btn) {
     } else {
       const ex = { i, kch, items, box, off };
       S.expanded.set(box.id, ex);
-      if (!S.selectedLoaded) {
-        // 没已选数据就判不了冲突 —— 顺手补一次（这是用户主动展开，不是轮询）
+      // 冲突判定的对手方是「已选」，必须用当下数据：用户可能刚在官方教务抢到课。
+      // 8 秒内用过就复用缓存，超过就强制重拉一次（用户主动展开，不是轮询）。
+      if (!S.selectedLoaded || Date.now() - (S.selectedAt || 0) > 8000) {
         box.innerHTML = '<div class="muted" style="margin-top:6px">正在读取已选课程以判定时间冲突…</div>';
-        await loadSelected(false);
+        await loadSelected(true);
       }
       try {
         await checkConflicts(candidatesOf(items, i, kch));
@@ -3247,6 +3394,65 @@ async function expandClasses(i, btn) {
   }
 }
 
+/* 教务由「未开放」翻成「已开放」时，把还停留在落盘快照上的界面切回实时。
+
+   · 正在「看落盘课程」（S.snapBucket）：整张搜索卡切回实时 ——
+     refreshCourseSearch() 内部会重打 Index、重拉类别、重搜索并按实时重展教学班。
+   · 只是展开着的教学班来自落盘（ex.off 非空）：把这些教学班按实时重取一遍。
+
+   都取不到时保持原样（旧快照和横幅还在），绝不把数据清空。 */
+function autoSwitchOfflineToLive() {
+  if (S.snapBucket) {
+    refreshCourseSearch().catch(() => {});
+    return;
+  }
+  let hasOfflineExpanded = false;
+  for (const ex of S.expanded.values()) {
+    if (ex && ex.off) { hasOfflineExpanded = true; break; }
+  }
+  if (!hasOfflineExpanded) return;
+  // 类别还没拉（开放瞬间 /api/state 先到、/api/init 还没跑）：走整卡刷新顺带补类别。
+  if (!S.tabs || !S.tabs.length) {
+    refreshCourseSearch().catch(() => {});
+    return;
+  }
+  refreshOfflineExpandedLive().catch(() => {});
+}
+
+/* 把「还在显示离线快照」的已展开教学班按实时数据重取一遍。
+   逐门 await，天然限速；单门失败就保留它原来的快照，不影响其它课。 */
+async function refreshOfflineExpandedLive() {
+  const targets = [];
+  for (const ex of S.expanded.values()) {
+    if (ex && ex.off && S.courses[ex.i]) targets.push(ex);
+  }
+  let ok = 0;
+  for (const ex of targets) {
+    const r = S.courses[ex.i];
+    const kch = ex.kch || r.kch_id || r.kch || '';
+    try {
+      const res = await api('GET', '/api/classes?kch_id=' + encodeURIComponent(kch)
+        + '&tab_index=' + ctxTabIndex()
+        + '&kklxdm=' + encodeURIComponent(r.kklxdm || '')
+        + '&kch=' + encodeURIComponent(r.kch || '')
+        + '&kcmc=' + encodeURIComponent(r.kcmc || ''));
+      if (!res || !Array.isArray(res.items)) continue;
+      ex.items = res.items;
+      ex.off = null;              // 已拿到实时数据 → 不再是「离线」
+      // 先立刻按实时数据重画（横幅这一刻就该消失），冲突判定之后再补一次。
+      renderClassRows(ex);
+      ok += 1;
+      try {
+        await checkConflicts(candidatesOf(ex.items, ex.i, kch));
+        renderClassRows(ex);
+      } catch (e) { /* 冲突判定失败不影响列表显示 */ }
+    } catch (e) {
+      // 这门课实时拿不到 → 保持原样（旧快照 + 横幅照旧）。
+    }
+  }
+  if (ok) logLine(`教务已开放，已把 ${ok} 门课的教学班切回实时数据`, 'ok');
+}
+
 function renderClassRows(ex) {
   const { i, kch, items, box, off } = ex;
   const free = items.filter((j) => !j.is_full).length;
@@ -3262,7 +3468,9 @@ function renderClassRows(ex) {
     ? new Date(off.saved_at * 1000).toLocaleString('zh-CN', { hour12: false }) : '时间未知';
   const offTip = off
     ? `<div class="note warn" style="margin:6px 0 0;padding:6px 9px">`
-      + `📂 <b>离线数据</b>（保存于 ${esc(offWhen)}）—— 教务当前查不到教学班，`
+      + `📂 <b>离线数据</b>（保存于 ${esc(offWhen)}）—— `
+      + (S.isOpen === true ? '教务已开放，但这门课的实时数据还没取到，'
+                           : '教务当前查不到教学班，')
       + `这是上次展开时存下来的，<b>余量可能已经变了</b>。`
       + `「+ 加入清单」照常可用。`
       + `</div>`
@@ -3272,8 +3480,14 @@ function renderClassRows(ex) {
     items.map((j, k) => {
       const key = j.do_id || `${kch}-${k}`;
       const mark = markOf(key);
+      const _fl = conflictFlags(key);
       const info = S.conflicts[key];
       const inPlan = isInPlan(j, kch);
+      // 这个教学班本身就已经在「已选」里 → 明确打个徽章，别让用户以为没抢到。
+      const gotCls = selectedClassOf(j, kch);
+      // 本轮刚抢到（清单 state=won）也要立刻显示，教务已选常有延迟。
+      const planWonClass = wonPlanForKch(kch).some((p) =>
+        p.jxb_id && j.jxb_id ? p.jxb_id === j.jxb_id : p.kch_id === kch);
 
       // 待选课**允许**时间冲突：按钮一律可用，只把风险写清楚。
       // 真正的取舍交给清单顺序 + 执行期的互斥跳过（谁先抢到，真撞的那些就不发了）。
@@ -3288,6 +3502,11 @@ function renderClassRows(ex) {
         tip = '这个教学班已在抢课清单里 —— 再点一次只把这**一个班**移出清单。'
             + '同一门课可以押多个班（多几个中签机会）：抢到其中任意一个班后，'
             + '这门课的其他班会自动跳过。';
+      } else if (_fl.sel && _fl.pend) {
+        cls = 'conflict';
+        label = '+ 加入（与已选撞 · 清单内互斥）';
+        tip = '这门班同时撞两处：与已选/已抢课程星期/节次/周次全撞，'
+            + '又与清单里已有的待选课真撞。加进去基本抢不到，仍允许加只做提示。';
       } else if (mark === 'hard') {
         cls = 'conflict';
         label = '+ 加入（与已选撞）';
@@ -3306,13 +3525,20 @@ function renderClassRows(ex) {
             + '想蹲退课名额，点「+ 蹲」加入蹲课清单。';
       }
 
-      const warnHtml = mark !== 'none' && info && info.hits.length
-        ? `<div class="cls-warn${mark === 'hard' ? '' : ' soft'}">` +
-          (inPlan ? '<b>已加入清单 · </b>' : '') +
-          info.hits.slice(0, 3).map((h) => esc(h.detail)).join('<br>') +
-          (info.count > 3 ? `<br>…另有 ${info.count - 3} 处` : '') +
-          '</div>'
-        : '';
+      // 只展示真正的时间冲突（hard）。与「已选」撞 → 红色警告；与**清单内其他
+      // 待选**撞 → 黄色提醒。两处**同时**撞时必须两条都亮（不能只留红）。
+      const hardHits = (info && info.hits ? info.hits : []);
+      // 「已选」与「已抢」都算硬冲突（都实打实占着课表），只是文案分开说清是谁。
+      const selHits = hardHits.filter((h) => h.source === 'selected' || h.source === 'won');
+      const pendHits = hardHits.filter((h) => h.source === 'pending');
+      const _block = (list, mutex) =>
+        `<div class="cls-warn${mutex ? ' mutex' : ''}">` +
+        `<b>${mutex ? '与清单内其他待选冲突' : '与已选/已抢时间冲突'}${inPlan ? '（已加入清单）' : ''} · </b>` +
+        list.slice(0, 3).map((h) => esc(h.detail)).join('<br>') +
+        (list.length > 3 ? `<br>…另有 ${list.length - 3} 处` : '') +
+        '</div>';
+      const warnHtml = (selHits.length ? _block(selHits, false) : '')
+                     + (pendHits.length ? _block(pendHits, true) : '');
 
       // 学分只在**课程**那一层显示（课程名旁边的徽章），教学班这行不再重复 ——
       // 同一门课各班学分一般相同，重复显示只是占地方、把时间/教师挤窄。
@@ -3343,6 +3569,8 @@ function renderClassRows(ex) {
             <span class="cls-time"><b>${esc(j.sksj_text || j.sksj || '时间待定')}</b></span>
             <span class="cls-meta">${esc(j.teacher_text || j.jsxx || '教师待定')}
               ${j.jxdd_text || j.jxdd ? ' · ' + esc(j.jxdd_text || j.jxdd) : ''}</span>
+            ${(gotCls || planWonClass) ? `<span class="pill won" style="margin-left:8px">${
+              (planWonClass || (gotCls && gotCls.can_drop)) ? '已抢到本班' : '已选本班'}</span>` : ''}
           </span>
           <span class="cls-btns">
             <button class="tiny ${cls}" data-k="${k}"
@@ -3546,8 +3774,26 @@ function addToPlan(course, jxb, candKey) {
   const t = currentTab();
   const ob = S.snapBucket;      // 非空 = 现在看的是**落盘数据**（未开放期）
   const key = candKey || jxb.do_id || kch;
-  const lv = levelOf(key);
+  const _flags = conflictFlags(key);
   const info = S.conflicts[key];
+
+  // ⭐ 定时抢课已开启（等待到点 / 正在抢）时再加课：**新加的课不会被这一轮抢**，
+  //    因为引擎开抢时拿的是那一刻的清单快照。必须先讲清楚，否则用户会以为
+  //    「加进去就一起抢了」，到点发现漏抢。用户要求：这种情况给弹窗提示。
+  const sc = S.schedule;
+  const schedArmed = !!(sc && sc.start_at
+    && (S.running || sc.start_at > serverNow()));
+  if (schedArmed) {
+    const ok = window.confirm(
+      '你已开启了定时抢课。\n\n'
+      + '如果再加课到选课清单，新加的课程不会被抢；\n'
+      + '想要一同抢需要重新定时（先停止，再重新设置开始时间并开始）。\n\n'
+      + '仍要把这门课加入清单吗？');
+    if (!ok) {
+      logLine('已取消加入（定时抢课进行中，清单未改动）', 'info');
+      return false;
+    }
+  }
 
   // 同一个教学班不重复加（do_id 优先；没 do_id 退回 jxb_id —— 离线数据只能靠它认）。
   // ⚠️ 判据**不能**用 kch_id：那等于「同课只能一个班」，正是这次放开的东西。
@@ -3591,15 +3837,14 @@ function addToPlan(course, jxb, candKey) {
   });
 
   const timeTip = (jxb.sksj_text || jxb.sksj || '').replace(/<br\s*\/?>/gi, ' / ');
-  const why = info && info.hits.length ? '：' + info.hits[0].detail : '';
+  const _hardHit = info && (info.hits || [])[0];
+  const why = _hardHit ? '：' + _hardHit.detail : '';
   // 同课第 2 个班起，把「这是一门课的备选班」说清楚 ——
   // 不交代的话用户会以为课表/清单里多了两门课。
   const nth = sameCourse ? `（同一门课的**第 ${sameCourse + 1} 个班**）` : '';
-  if (lv === 'hard') {
+  if (_flags.sel) {
     logLine(`⚠ 已加入${nth}（与已有安排时间冲突）：${course.kcmc || kch}（${timeTip}）${why}` +
             `\n   → 冲突不拦；抢课时若同节次的其他课先抢到，本项会自动跳过`, 'warn');
-  } else if (lv === 'soft') {
-    logLine(`⚠ 已加入${nth}（节次重叠、周次错开）：${course.kcmc || kch}（${timeTip}）${why}`, 'warn');
   } else {
     logLine(`已加入清单${nth}：${course.kcmc || kch}（${timeTip}）`, 'ok');
   }
@@ -3758,12 +4003,12 @@ function renderPlan() {
     const tabName = (_tab || {}).name || p.kklxdm || '';
     const mk = markOf(planKey(p));
     const mtx = mutexOf(i);
+    // 与「已选」时间冲突 → **红色警告**（用户要求保留红色）；清单内互斥用黄色。
     const warn = mk === 'hard'
       ? ' <span class="pill err"><span class="dot"></span>与已选时间冲突</span>'
-      : (mk === 'soft' ? ' <span class="pill warn"><span class="dot"></span>与已选节次重叠</span>' : '');
+      : '';
     const mtxPill = mtx.length
-      ? ` <span class="pill warn" title="这几项**真的**撞时间（星期+节次+周次都重叠），` +
-        `只能上成其中一门；抢课时按本表顺序来，谁先抢到，与之相撞的自动跳过"><span class="dot"></span>` +
+      ? ` <span class="pill warn" title="清单内时间互斥，会正常按顺序抢课，一门抢到后另一门自动跳过"><span class="dot"></span>` +
         `⇄ 互斥 #${mtx.join(', #')}</span>`
       : '';
     return `
@@ -4422,7 +4667,29 @@ function handleEvent(ev) {
     case 'attempt':
       logLine(`${tail}${ev.message}`, 'info'); break;
     case 'success':
-      logLine(`${tail}✅ ${ev.message}（第 ${ev.attempt} 次，${ev.elapsed_ms}ms）`, 'ok'); break;
+      logLine(`${tail}✅ ${ev.message}（第 ${ev.attempt} 次，${ev.elapsed_ms}ms）`, 'ok');
+      // 事件里的 item_key 是「kch_id」或「kch_id/do_id」，先本地立刻标记为已抢，
+      // 保证 SSE 到达的这一帧课程卡就亮胶囊（状态接口可能比事件晚一拍）。
+      {
+        const key = String(ev.item_key || '').split('/')[0];
+        let hit = false;
+        for (const p of (S.plan || [])) {
+          if (key && p.kch_id === key && p.state !== 'won') { p.state = 'won'; hit = true; }
+        }
+        for (const w of (S.wait || [])) {
+          if (key && w.kch_id === key && w.state !== 'won') { w.state = 'won'; hit = true; }
+        }
+        if (hit) {
+          S.wonKey = S.plan.filter((p) => p.state === 'won').map((p) => p.jxb_id || p.kch_id).sort().join('|');
+          try { refreshCourseBadges(); } catch (_) {}
+          try { rerenderExpanded(); } catch (_) {}
+          renderTimetable();
+        }
+      }
+      // 抢到的那一刻就把运行态拉回来：课程卡「已抢」胶囊/教学班徽章立即亮，
+      // 不等 3 秒轮询（用户 2026-12-29 报「要刷新才显示」）。
+      refreshState({ quietRevLog: true }).catch(() => {});
+      break;
     case 'retry_wait':
       logLine(`${tail}✗ ${ev.message}${hint} → 重试`, 'warn'); break;
     case 'give_up':

@@ -422,8 +422,8 @@ expect("⭐ 每一次尝试都被本地闸门挡下", cli.gate_blocks >= 1,
 expect("⭐⭐ 未开放**不吃**盲提交额度：attempts 全程为 0"
        "（额度管的是真打出去的写请求，零请求 = 零次盲提交）",
        item.attempts == 0, f"attempts={item.attempts}")
-expect("⭐⭐ 生产耐心 = 60 秒（2026-10-13 用户要求「重抓等候改为 1 分钟」）",
-       _PROD_NOT_OPEN_GRACE_S == 60.0, f"实际 {_PROD_NOT_OPEN_GRACE_S}")
+expect("⭐⭐ 生产耐心 = 120 秒（2026-12-29 用户要求轮流发送加到 2 分钟）",
+       _PROD_NOT_OPEN_GRACE_S == 120.0, f"实际 {_PROD_NOT_OPEN_GRACE_S}")
 expect("重抓上下文有上限（按时间收口，没有无限重抓）",
        cli.init_calls.count(True) <= 12, f"force init {cli.init_calls.count(True)} 次")
 expect("日志交代了「等满耐心仍未开放」",
@@ -496,8 +496,8 @@ try:
     expect("⭐ 串行：照常报「第 N 次尝试」（它确实算一次尝试）",
            any("第 3/3 次尝试" in m for m in msgs_s),
            f"{[m for m in msgs_s if '次尝试' in m]}")
-    expect("⭐ 两档生产的耐心值都对：串行 30 秒 / 轮流 60 秒",
-           _PROD_SERIAL_NOT_OPEN_GRACE_S == 30.0 and _PROD_NOT_OPEN_GRACE_S == 60.0,
+    expect("⭐ 两档生产的耐心值都对：串行 30 秒 / 轮流 120 秒",
+           _PROD_SERIAL_NOT_OPEN_GRACE_S == 30.0 and _PROD_NOT_OPEN_GRACE_S == 120.0,
            f"serial={_PROD_SERIAL_NOT_OPEN_GRACE_S} rr={_PROD_NOT_OPEN_GRACE_S}")
     expect("  串行下也没往服务器发过写请求（仍然是零请求，只是额度被计入）",
            len(srv_s.submits()) == 0, f"{srv_s.submits()}")

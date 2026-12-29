@@ -241,7 +241,3 @@ class ServerClock:
             "lead_ms": round(self.lead_seconds() * 1000),
             "text": self.describe(),
         }
-
-
-# 进程级默认时钟（命令行一次性场景用；每个 HttpSession 自带独立实例）
-DEFAULT_CLOCK = ServerClock()

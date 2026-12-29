@@ -17,7 +17,7 @@ import os
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from core.client import ZfClient
@@ -1341,7 +1341,12 @@ class Runtime:
 
         清单项算进来是必要的：同一轮里待选的两门课互相撞时间，也得在加课时就拦住。
         """
-        out: list[ScheduleEntry] = list(self.selected or [])
+        # ⭐ 已选缓存里 `can_drop=True` 的行就是「已抢」——教务给的是「退课」按钮，
+        # 说明这门课是我们自己抢到手的。它的冲突文案应写「已抢」，不能一律写「已选」。
+        out: list[ScheduleEntry] = [
+            replace(e, source="won") if getattr(e, "can_drop", False) else e
+            for e in (self.selected or [])
+        ]
         plan = self._plan
         if plan:
             for it in plan.items:
@@ -1353,7 +1358,10 @@ class Runtime:
                         kcmc=it.kcmc or it.kch_id,
                         jxbmc=it.kcmc or "",
                         slots=list(it.slots),
-                        source="pending",
+                        # ⭐ 已抢到（本轮 WON）的项也要参与冲突判定，而且要与「已选」
+                        # 同档 —— 那门课已经在你名下、实打实占着课表，再押一个撞点的
+                        # 班根本抢不上。标成 won 让界面显示「已抢」而不是「待选」。
+                        source="won" if it.state is TaskState.WON else "pending",
                     )
                 )
         return out
@@ -1509,6 +1517,10 @@ class Runtime:
             self.mark_session_invalid(
                 getattr(ev, "message", "") or "登录态已失效", notify=False
             )
+        elif ev.type is EventType.SUCCESS:
+            # ⭐ 抢到/蹲到一门课后，已选缓存立刻作废 —— 否则下一轮冲突判定还拿
+            # 旧快照（不含刚抢到的这门）去比，会漏报。下次 /api/conflict 会补拉。
+            self.invalidate_selected()
 
     def clamp_since(self, since: object) -> int:
         """把「可能是上一次服务进程留下的」陈旧游标夹回 0。

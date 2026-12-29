@@ -44,7 +44,6 @@ PORTAL_MARKERS = [
     ]),
 ]
 
-IPV4_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b")
 JS_LOCATION_RE = re.compile(
     r"""(?:window\.)?location(?:\.href)?\s*=\s*["']([^"']+)["']"""
     r"""|location\.replace\(\s*["']([^"']+)["']\s*\)""",
@@ -336,22 +335,6 @@ def is_online_result(r: dict) -> bool:
     return r.get("status") == 200 and "microsoft connect test" in (
         r.get("body") or ""
     ).lower()
-
-
-def internet_ok(opener, check_url: str = "") -> tuple[bool, str]:
-    """外网是否真的可用（只作参考，不作为校园网登录的成功判据）。"""
-    ncsi = http_probe(opener, TEST_URLS[0][1], timeout=4)
-    if is_online_result(ncsi):
-        return True, TEST_URLS[0][1]
-    if check_url and check_url != TEST_URLS[0][1]:
-        r = http_probe(opener, check_url, timeout=4)
-        if (
-            r.get("status") == 200
-            and not r.get("location")
-            and identify_portal(r.get("body", ""))[0] == "unknown"
-        ):
-            return True, check_url
-    return False, ""
 
 
 REDIRECT_CODES = (301, 302, 303, 307, 308)
